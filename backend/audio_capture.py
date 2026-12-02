@@ -163,13 +163,29 @@ class CaptureSource(threading.Thread):
             # stuck inside the native read crashes the process at shutdown.
             # Polling adds at most ~15 ms on top of the 100 ms block cadence.
             accumulated = b""
+            # WASAPI loopback simply delivers NOTHING while the system is
+            # silent - not even zero-filled frames. Downstream, though, the
+            # VAD only closes an utterance when it consumes enough trailing
+            # silence: without fabricated silence the final transcript of
+            # everything someone just said would stall until the NEXT person
+            # starts speaking (observed end-to-end: 9 partials, 0 finals).
+            # We therefore clock out silence blocks at the capture cadence
+            # whenever the hardware starves us.
+            block_seconds = self.block_ms / 1000.0
+            silence_samples = round(frames * TARGET_RATE / self.rate)
+            last_emit = time.time()
             while not self._stop_event.is_set():
                 try:
                     avail = stream.get_read_available()
                 except OSError:
                     break
                 if avail <= 0:
-                    time.sleep(0.015)
+                    now = time.time()
+                    if now - last_emit >= block_seconds:
+                        self.callback(np.zeros(silence_samples, dtype=np.float32), now)
+                        last_emit = now
+                    else:
+                        time.sleep(0.015)
                     continue
                 try:
                     take = min(avail, frames)
@@ -177,6 +193,7 @@ class CaptureSource(threading.Thread):
                 except OSError:
                     break
                 end_wallclock = time.time()
+                last_emit = end_wallclock
                 accumulated += raw
                 # emit in whole-block units so downstream timing is uniform
                 block_bytes = frames * self.channels * 2

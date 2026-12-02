@@ -70,6 +70,13 @@ class DiarizationConfig:
     similarity_threshold: float = 0.62  # cosine sim to join an existing speaker
     min_embedding_seconds: float = 0.8  # embeddings unreliable below this
     centroid_momentum: float = 0.7      # running mean update weight
+    # anti-explosion: a new speaker requires two independent sightings of the
+    # same voice (>=confirm_embedding_seconds each) within the pending window.
+    # without this, every noisy/overlapped utterance spawned a phantom
+    # speaker - real meetings produced dozens of false clusters.
+    confirm_embedding_seconds: float = 1.5
+    max_speakers: int = 10              # beyond this, force-join nearest
+    weak_threshold: float = 0.45
 
 
 @dataclass

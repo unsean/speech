@@ -252,11 +252,14 @@ class StreamingTranscriber:
         self._enqueue(kind="progressive", audio=audio, end_sample=now)
 
     def _compose_prompt(self) -> str | None:
-        if self.context_prompt == self.cfg.base_prompt:
-            return self.context_prompt
-        if self.context_prompt and self.cfg.base_prompt:
-            return (self.cfg.base_prompt + " " + self.context_prompt)[:440]
-        return self.context_prompt or self.cfg.base_prompt or None
+        # NOTE: earlier versions fed the tail of the previous transcript back
+        # into the prompt for cross-utterance continuity. In practice this is
+        # a repetition amplifier: once the decoder repeats a phrase, the
+        # prompt contains the repetition, the next pass continues the
+        # pattern, and the loop snowballs into endless duplicated text
+        # (observed in real usage). The static bilingual priming prompt keeps
+        # the measured code-switching benefit without the feedback risk.
+        return self.cfg.base_prompt or None
 
     def _enqueue(self, kind: str, audio: np.ndarray, end_sample: int,
                  extract_embedding: bool = False) -> None:
@@ -336,9 +339,6 @@ class StreamingTranscriber:
             else:  # final
                 latency = time.time() - job.enqueued_wallclock
                 self.finalization_latencies.append(latency)
-                # update rolling context for cross-segment continuity
-                tail = result.text[-120:]
-                self.context_prompt = tail if tail else self.context_prompt
 
                 self.emit(TranscriptEvent(
                     type="final",
@@ -356,5 +356,7 @@ class StreamingTranscriber:
                         "wallclock_start": job.segment_start_wallclock,
                         "wallclock_end": job.segment_end_wallclock,
                         "embedding": getattr(result, "embedding", None),
+                        "subsegments": getattr(result, "subsegments", None),
+                        "words": result.words,
                     },
                 ))

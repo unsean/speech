@@ -35,6 +35,9 @@ class Pipeline:
             similarity_threshold=cfg.diarization.similarity_threshold,
             centroid_momentum=cfg.diarization.centroid_momentum,
             min_embedding_seconds=cfg.diarization.min_embedding_seconds,
+            confirm_embedding_seconds=cfg.diarization.confirm_embedding_seconds,
+            max_speakers=cfg.diarization.max_speakers,
+            weak_threshold=cfg.diarization.weak_threshold,
         )
         self.worker: InferenceWorker | None = None
         self.capture = CaptureManager()
@@ -131,6 +134,15 @@ class Pipeline:
         self._broadcast({"type": "level", "channel": kind,
                          "rms": round(rms, 5), "peak": round(peak, 4),
                          "wallclock": wallclock})
+        # noise-floor gate: near-silent noise (mic hiss, room tone at -60dB)
+        # still occasionally fires the neural VAD, and Whisper then fills the
+        # "utterance" with textbook hallucinations ("Terima kasih telah
+        # menonton!"). Measured mic noise floor here peaks at rms ~0.0006
+        # while even quiet real speech sits above ~0.01, so 0.002 is a wide,
+        # safe margin. Gating to zeros (not dropping) keeps stream timing
+        # continuous.
+        if rms < 0.002 and len(pcm):
+            pcm = np.zeros_like(pcm)
         events = ch["vad"].feed(pcm)
         ch["transcriber"].feed_audio(pcm, events, wallclock)
 
@@ -161,44 +173,124 @@ class Pipeline:
                     data.setdefault("speaker_hint", hint)
 
         elif evt.type == "final":
-            duration = data.get("audio_seconds", 0.0)
-            if evt.channel == "mic":
-                speaker = self.cfg.capture.mic_label
-                sim = 1.0
-            else:
-                # clusterer handles None/too-short embeddings via fallback
-                speaker, sim = self.clusterer.assign(
-                    embedding, duration,
-                    fallback_label=self.session.last_speaker(evt.channel),
-                )
-            self.session.remember_speaker(evt.channel, speaker)
-            record = {
-                **data,
+            subsegments = data.pop("subsegments", None)
+            words = data.pop("words", None)
+            if subsegments and len(subsegments) >= 2 and words and evt.channel != "mic":
+                if self._emit_split_final(evt, data, subsegments, words):
+                    return
+                # fall through to the single-speaker path when splitting
+                # produced nothing usable
+
+        if evt.type == "final":
+            record = self._finalize_one(evt, data, embedding,
+                                        duration_seconds=data.get("audio_seconds", 0.0),
+                                        text=data.get("text", ""),
+                                        wallclock_start=data.get("wallclock_start", time.time()),
+                                        wallclock_end=data.get("wallclock_end", time.time()))
+            self._broadcast({"type": "final", "channel": evt.channel,
+                             "segment_id": evt.segment_id, **record})
+            return
+
+        if evt.type == "partial":
+            out = {
+                "type": evt.type,
                 "channel": evt.channel,
                 "segment_id": evt.segment_id,
-                "speaker_label": speaker,
-                "speaker_display": self.session.display_name(speaker),
-                "speaker_similarity": round(sim, 3),
-                "wallclock_start": data.get("wallclock_start", time.time()),
-                "wallclock_end": data.get("wallclock_end", time.time()),
+                **{k: v for k, v in data.items()
+                   if k not in ("embedding", "subsegments", "words")},
             }
-            # RTF derived for latency summary
-            if data.get("inference_ms") and data.get("audio_seconds"):
-                record["rtf"] = round(
-                    data["inference_ms"] / 1000.0 / max(1e-6, data["audio_seconds"]), 3)
-            self.session.add_final(evt.segment_id, record)
-            data = {**record}
-
+            self._broadcast(out)
         elif evt.type == "dropped":
             self.session.drop_partial(evt.segment_id)
+            self._broadcast({"type": "dropped", "channel": evt.channel,
+                             "segment_id": evt.segment_id,
+                             **{k: v for k, v in data.items()
+                                if k not in ("embedding", "subsegments", "words")}})
+        elif evt.type not in ("final",):
+            self._broadcast({
+                "type": evt.type,
+                "channel": evt.channel,
+                "segment_id": evt.segment_id,
+                **{k: v for k, v in data.items()
+                   if k not in ("embedding", "subsegments", "words")},
+            })
 
-        out = {
-            "type": evt.type,
+    # ----------------------------------------------------- final splitting
+
+    def _assign_speaker(self, channel: str, embedding,
+                        duration_seconds: float) -> tuple[str, float]:
+        if channel == "mic":
+            return self.cfg.capture.mic_label, 1.0
+        return self.clusterer.assign(
+            embedding, duration_seconds,
+            fallback_label=self.session.last_speaker(channel),
+        )
+
+    def _finalize_one(self, evt, data, embedding, duration_seconds,
+                      text, wallclock_start, wallclock_end) -> dict:
+        """Cluster attribution + session bookkeeping for one final piece
+        (a whole utterance, or one subsegment of a split). Returns the
+        broadcastable record."""
+        speaker, sim = self._assign_speaker(evt.channel, embedding, duration_seconds)
+        self.session.remember_speaker(evt.channel, speaker)
+        record = {
+            **data,
+            "text": text,
             "channel": evt.channel,
             "segment_id": evt.segment_id,
-            **{k: v for k, v in data.items() if k != "embedding"},
+            "speaker_label": speaker,
+            "speaker_display": self.session.display_name(speaker),
+            "speaker_similarity": round(sim, 3),
+            "wallclock_start": wallclock_start,
+            "wallclock_end": wallclock_end,
         }
-        self._broadcast(out)
+        if data.get("inference_ms") and data.get("audio_seconds"):
+            record["rtf"] = round(
+                data["inference_ms"] / 1000.0 / max(1e-6, data["audio_seconds"]), 3)
+        record.pop("embedding", None)
+        record.pop("subsegments", None)
+        record.pop("words", None)
+        self.session.add_final(evt.segment_id, record)
+        return record
+
+    def _emit_split_final(self, evt, data, subsegments, words) -> bool:
+        """A long utterance contains multiple speakers: split its text at the
+        detected change points and emit one final per speaker turn. Returns
+        False when the split is unusable (caller falls back to single)."""
+        from .speaker_change import split_words_by_boundaries
+
+        boundaries = [sub["start"] for sub in subsegments[1:]]
+        parts_words = split_words_by_boundaries(words, boundaries)
+        if len(parts_words) != len(subsegments):
+            return False
+
+        base_wallclock = data.get("wallclock_start", time.time())
+        pieces = []
+        for sub, ws in zip(subsegments, parts_words):
+            text = "".join(w[0] for w in ws).strip()
+            if not text:
+                continue  # music/noise-only piece or mistimed boundary
+            pieces.append({
+                "text": text,
+                "embedding": sub["embedding"],
+                "duration": sub["end"] - sub["start"],
+                "wallclock_start": base_wallclock + sub["start"],
+                "wallclock_end": base_wallclock + sub["end"],
+            })
+        if len(pieces) < 2:
+            return False  # splitting adds nothing - one voice has all the text
+
+        for piece in pieces:
+            record = self._finalize_one(
+                evt, data, piece["embedding"], piece["duration"],
+                text=piece["text"],
+                wallclock_start=piece["wallclock_start"],
+                wallclock_end=piece["wallclock_end"],
+            )
+            record["split_of_segment"] = True
+            self._broadcast({"type": "final", "channel": evt.channel,
+                             "segment_id": evt.segment_id, **record})
+        return True
 
     def _broadcast(self, msg: dict) -> None:
         try:

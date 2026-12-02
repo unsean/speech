@@ -34,6 +34,107 @@ class InferenceWorker(threading.Thread):
         self._stop_event.set()
         self.jobs.put(None)
 
+    # utterances below this length carry a single voice reliably enough that
+    # change analysis is skipped entirely
+    ANALYSIS_MIN_SECONDS = 3.0
+
+    def _analyze_speaker_changes(self, audio) -> list[dict] | None:
+        """Sliding-window embedding analysis of one utterance.
+
+        Returns [{"start","end","embedding"}] (seconds, utterance-relative)
+        when the utterance is long enough to analyze - whether or not any
+        change was found (a single-entry list means one voice throughout).
+        """
+        import numpy as np
+        from .speaker_change import (sliding_windows, detect_change_points,
+                                     merge_short_subsegments)
+
+        dur = len(audio) / 16000.0
+        if dur < self.ANALYSIS_MIN_SECONDS or self.embedder is None:
+            return None
+        win_offsets = sliding_windows(len(audio))
+        windows = [audio[s:e] for s, e in win_offsets]
+        # energy gating: embeddings of silence are numerical noise that fakes
+        # speaker changes at every natural pause. Windows below the floor are
+        # excluded (None) and detection bridges over them. Floor is adaptive
+        # because speech levels vary with mic gain and meeting volume.
+        # speech-fraction gating: a window is only trustworthy when most of
+        # it is actually voiced. RMS-over-the-whole-window is not enough -
+        # speech fading into trailing silence can pass an RMS bar while half
+        # the window is dead air, and such partial windows embed as garbage
+        # that fakes speaker changes both in detection AND in verification.
+        # Require >= half of the 100ms sub-blocks to be energized instead.
+        block = 1600  # 100ms
+        fracs = []
+        maxrms = 0.0
+        for w in windows:
+            if not len(w):
+                fracs.append(0.0)
+                continue
+            r = float(np.sqrt(np.mean(w ** 2)))
+            maxrms = max(maxrms, r)
+            fracs.append((w, r))
+        floor = max(0.003, 0.10 * maxrms)
+
+        def speech_fraction(w):
+            n = len(w) // block
+            if n == 0:
+                return 1.0 if float(np.sqrt(np.mean(w ** 2))) >= floor else 0.0
+            act = sum(1 for k in range(n)
+                      if float(np.sqrt(np.mean(w[k*block:(k+1)*block] ** 2))) >= floor)
+            return act / n
+
+        windows = [w if (r >= floor and speech_fraction(w) >= 0.5) else None
+                   for w, r in fracs]
+        # batch-embed only valid windows, then scatter back to aligned positions
+        valid_idx = [i for i, w in enumerate(windows) if w is not None]
+        embs: list = [None] * len(windows)
+        if valid_idx:
+            valid_embs = self.embedder.embed_batch([windows[i] for i in valid_idx])
+            for i, e in zip(valid_idx, valid_embs):
+                embs[i] = e
+        boundaries = detect_change_points(embs)
+        if not boundaries:
+            return None  # single voice - caller uses the whole-utterance path
+
+        # two-stage detection: sliding windows PROPOSE boundaries, then each
+        # boundary is VERIFIED with embeddings of the exact slices on either
+        # side. Partially silence-contaminated windows produce unreliable
+        # embeddings that can fake a change even for one continuous voice -
+        # but long exact-slice embeddings average content out, so same-voice
+        # sides score high and the false boundary is dropped.
+        for _ in range(4):  # verification passes; normally resolves in one
+            times = [(0.0, boundaries[0])]
+            for i in range(1, len(boundaries)):
+                times.append((boundaries[i - 1], boundaries[i]))
+            times.append((boundaries[-1], dur))
+            times = merge_short_subsegments(times)
+            if len(times) < 2:
+                return None
+            slices = [audio[int(s_ * 16000):int(e_ * 16000)] for s_, e_ in times]
+            sub_embs = self.embedder.embed_batch(slices)
+
+            # rebuild boundaries from the merged time ranges - merging can
+            # shift them, so verification must compare the slices as merged
+            merged_bounds = [t[0] for t in times[1:]]
+            drop = set()
+            for k, b in enumerate(merged_bounds):
+                ea, eb = sub_embs[k], sub_embs[k + 1]
+                # unverifiable (slice too short) or similar voices: the
+                # boundary is not justified - split cautiously, never on noise
+                if ea is None or eb is None or float(np.dot(ea, eb)) >= 0.45:
+                    drop.add(round(b, 4))
+            if not drop:
+                break
+            boundaries = [b for b in boundaries if round(b, 4) not in drop]
+            if not boundaries:
+                return None
+
+        if len(times) < 2:
+            return None
+        return [{"start": s_, "end": e_, "embedding": emb}
+                for (s_, e_), emb in zip(times, sub_embs)]
+
     def run(self) -> None:
         while not self._stop_event.is_set():
             job = self.jobs.get()
@@ -48,8 +149,15 @@ class InferenceWorker(threading.Thread):
                                              beam_size=job.beam_size)
                 if job.extract_embedding and self.embedder is not None:
                     result.embedding = self.embedder.embed(job.audio)
+                    # speaker-change analysis for long utterances: one VAD
+                    # segment can contain several speakers when turns change
+                    # without a silence gap. All GPU work stays on this
+                    # thread - sliding windows and exact subsegment slices
+                    # are each extracted as one batched forward pass.
+                    result.subsegments = self._analyze_speaker_changes(job.audio)
                 else:
                     result.embedding = None
+                    result.subsegments = None
                 self.jobs_processed += 1
                 self.on_result(job, result)
             except Exception as exc:

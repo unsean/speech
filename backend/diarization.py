@@ -66,18 +66,77 @@ class SpeakerEmbedder:
         norm = np.linalg.norm(vec)
         return vec / norm if norm > 0 else None
 
+    def embed_batch(self, audios: list[np.ndarray]) -> list[np.ndarray | None]:
+        """Batched embeddings for variable-length slices - one forward pass.
+
+        Used by speaker-change detection, where a long utterance is analyzed
+        as many sliding windows; batching keeps the GPU cost of a dozen
+        windows close to the cost of one. Slices below 0.5 s yield None.
+        """
+        import torch
+
+        valid = [(i, a) for i, a in enumerate(audios)
+                 if len(a) >= int(0.5 * SAMPLE_RATE)]
+        out: list[np.ndarray | None] = [None] * len(audios)
+        if not valid:
+            return out
+        maxlen = max(len(a) for _, a in valid)
+        batch = np.zeros((len(valid), maxlen), dtype=np.float32)
+        lens = []
+        for row, (i, a) in enumerate(valid):
+            batch[row, :len(a)] = a
+            lens.append(len(a) / maxlen)
+        with torch.no_grad():
+            wav = torch.from_numpy(batch).to(self.device)
+            wav_lens = torch.tensor(lens, dtype=torch.float32).to(self.device)
+            emb = self.classifier.encode_batch(wav, wav_lens=wav_lens)
+        emb = emb.squeeze(1).cpu().numpy().astype(np.float32)  # (N, 192)
+        for row, (i, _) in enumerate(valid):
+            vec = emb[row]
+            norm = np.linalg.norm(vec)
+            out[i] = vec / norm if norm > 0 else None
+        return out
+
 
 class OnlineSpeakerClusterer:
     """Assigns embeddings to speaker labels incrementally."""
 
     def __init__(self, similarity_threshold: float = 0.62,
                  centroid_momentum: float = 0.7,
-                 min_embedding_seconds: float = 0.8):
+                 min_embedding_seconds: float = 0.8,
+                 confirm_embedding_seconds: float = 1.5,
+                 max_speakers: int = 10,
+                 weak_threshold: float = 0.45,
+                 pending_ttl_seconds: float = 45.0,
+                 max_pending: int = 3,
+                 instant_new_seconds: float = 2.5,
+                 instant_new_sim: float = 0.3):
         self.threshold = similarity_threshold
         self.momentum = centroid_momentum
         self.min_seconds = min_embedding_seconds
+        # embeddings shorter than this may join but may never shape or create
+        # clusters; cluster CREATION additionally requires confirmation (below)
+        self.confirm_seconds = confirm_embedding_seconds
+        self.max_speakers = max_speakers
+        self.weak_threshold = weak_threshold
+        self.pending_ttl = pending_ttl_seconds
+        self.max_pending = max_pending
+        # decisive evidence of a genuinely new voice: a long, clean embedding
+        # that matches NO existing centroid even weakly. Measured separations:
+        # same voice long slices essentially never drop under ~0.45, while
+        # different clean voices sit at 0.1-0.29. Blended/overlapped audio
+        # correlates moderately with its constituent voices (0.3-0.6), so it
+        # does not pass this bar - it still needs confirmation. Without this
+        # tier every genuinely new speaker was mislabeled until their second
+        # utterance, which dominates the user-visible error rate in practice.
+        self.instant_seconds = instant_new_seconds
+        self.instant_sim = instant_new_sim
         self.speakers: dict[str, dict] = {}  # label -> {centroid, count}
         self._counter = 0
+        # unconfirmed embeddings waiting for a second independent sighting of
+        # the same voice - the anti-explosion mechanism. One noisy embedding
+        # (overlap, bad audio, blended turn) never spawns a speaker on its own.
+        self.pending: list[dict] = []  # {"emb", "time"}
         # diagnostics for the report: similarity distribution of decisions
         self.decision_log: list[dict] = []
 
@@ -91,13 +150,21 @@ class OnlineSpeakerClusterer:
                fallback_label: str | None = None) -> tuple[str, float]:
         """Return (speaker_label, similarity).
 
-        Graded trust for short utterances: embeddings below ``min_seconds``
-        are noisy, so they may JOIN or CREATE speakers but never update
-        centroids - they can vote, but they cannot shape the cluster space.
+        Trust levels:
+        - below ``min_seconds``: vote only (join existing, never shape)
+        - ``min_seconds``..``confirm_seconds``: join + update centroids
+        - ``confirm_seconds``+ : may additionally create speakers, but only
+          with confirmation - a second independent embedding matching this
+          one within the pending window. This kills the speaker-explosion
+          failure mode where every noisy/overlapped utterance spawned a new
+          cluster (real meetings produced dozens of phantom speakers).
         """
+        import time as _time
+
         if embedding is None:
             return (fallback_label or "UNKNOWN"), 0.0
         reliable = duration_seconds >= self.min_seconds
+        confident = duration_seconds >= self.confirm_seconds
 
         best_label, best_sim = None, -1.0
         for label, spk in self.speakers.items():
@@ -105,6 +172,7 @@ class OnlineSpeakerClusterer:
             if sim > best_sim:
                 best_label, best_sim = label, sim
 
+        # ---- case 1: confident join of an existing speaker
         if best_label is not None and best_sim >= self.threshold:
             if reliable:
                 spk = self.speakers[best_label]
@@ -116,20 +184,70 @@ class OnlineSpeakerClusterer:
                                       "decision": "join" if reliable else "join_short"})
             return best_label, best_sim
 
-        if not reliable:
-            # too short to justify a new speaker, and no close match -
-            # the honest answer is "same as whoever spoke last"
+        # ---- case 2: at capacity - force-assign nearest, never explode
+        if len(self.speakers) >= self.max_speakers and best_label is not None:
+            self.decision_log.append({"label": best_label, "sim": best_sim,
+                                      "decision": "forced_join_cap"})
+            return best_label, best_sim
+
+        # ---- case 3: decisive new-voice evidence - long clean embedding
+        # that matches nobody even weakly. Instant creation, no confirmation
+        # needed: same-voice embeddings at this duration do not score this
+        # low unless the audio itself is broken.
+        if (best_label is not None and duration_seconds >= self.instant_seconds
+                and best_sim < self.instant_sim):
+            label = self._new_label()
+            self.speakers[label] = {"centroid": embedding.copy(), "count": 1}
+            self.decision_log.append({"label": label, "sim": best_sim,
+                                      "decision": "new_instant"})
+            return label, best_sim
+
+        # ---- case 4: check the pending buffer for a confirmation match
+        now = _time.time()
+        self.pending = [p for p in self.pending
+                        if now - p["time"] <= self.pending_ttl]
+        if confident:
+            for slot in self.pending:
+                sim = float(np.dot(embedding, slot["emb"]))
+                if sim >= self.threshold:
+                    # two independent sightings of the same voice - confirmed
+                    label = self._new_label()
+                    centroid = slot["emb"] + embedding
+                    centroid /= np.linalg.norm(centroid)
+                    self.speakers[label] = {"centroid": centroid, "count": 2}
+                    self.pending.remove(slot)
+                    self.decision_log.append({"label": label, "sim": sim,
+                                              "decision": "new_confirmed"})
+                    return label, sim
+
+            # ---- case 5: bootstrap - the very first voice in a meeting is
+            # allowed to found the first cluster immediately, otherwise
+            # nothing could ever start
+            if not self.speakers and not self.pending:
+                label = self._new_label()
+                self.speakers[label] = {"centroid": embedding.copy(), "count": 1}
+                self.decision_log.append({"label": label, "sim": best_sim,
+                                          "decision": "new_bootstrap"})
+                return label, best_sim
+
+            # park this embedding pending confirmation
+            self.pending.append({"emb": embedding.copy(), "time": now})
+            if len(self.pending) > self.max_pending:
+                self.pending.pop(0)
+            self.decision_log.append({"label": fallback_label or best_label or "UNKNOWN",
+                                      "sim": best_sim, "decision": "parked_pending"})
+        else:
             self.decision_log.append({"label": fallback_label or "UNKNOWN",
                                       "sim": best_sim, "decision": "fallback_short"})
-            return (fallback_label or "UNKNOWN"), best_sim
 
-        label = self._new_label()
-        self.speakers[label] = {"centroid": embedding.copy(), "count": 1}
-        self.decision_log.append({"label": label, "sim": best_sim,
-                                  "decision": "new"})
-        return label, best_sim
+        # ---- unconfirmed: display as nearest weak match if plausible,
+        # otherwise whoever spoke last - never a new label
+        if best_label is not None and best_sim >= self.weak_threshold:
+            return best_label, best_sim
+        return (fallback_label or best_label or "UNKNOWN"), best_sim
 
     def reset(self) -> None:
         self.speakers.clear()
         self._counter = 0
+        self.pending.clear()
         self.decision_log.clear()
