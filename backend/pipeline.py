@@ -258,6 +258,7 @@ class Pipeline:
         detected change points and emit one final per speaker turn. Returns
         False when the split is unusable (caller falls back to single)."""
         from .speaker_change import split_words_by_boundaries
+        from .asr_engine import collapse_repetition_loops
 
         boundaries = [sub["start"] for sub in subsegments[1:]]
         parts_words = split_words_by_boundaries(words, boundaries)
@@ -267,7 +268,11 @@ class Pipeline:
         base_wallclock = data.get("wallclock_start", time.time())
         pieces = []
         for sub, ws in zip(subsegments, parts_words):
-            text = "".join(w[0] for w in ws).strip()
+            # collapse here too: the engine truncates looped repetitions in
+            # the whole-utterance text, but the words array stays untruncated
+            # (timings are still correct) - joining words back verbatim would
+            # resurrect the very loops the safety net removed
+            text = collapse_repetition_loops("".join(w[0] for w in ws).strip())
             if not text:
                 continue  # music/noise-only piece or mistimed boundary
             pieces.append({

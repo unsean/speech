@@ -24,8 +24,9 @@ PRIME = "Bahasa Indonesia campur English. Code-switching transcription."
 
 wers_p, wers_n = [], []
 out = []
-for item in meta[:12]:
-    d, sr = sf.read(item["file"] if "wav" in item["file"] else f'experiments/datasets/codeswitch/{item["file"]}')
+pairs = sorted(meta.items())[:12] if isinstance(meta, dict) else [(i["file"], i["text"]) for i in meta[:12]]
+for fname, ref_text in pairs:
+    d, sr = sf.read(f'experiments/datasets/codeswitch/{fname}')
     if d.ndim > 1: d = d.mean(axis=1)
     if sr != 16000:
         from scipy.signal import resample_poly
@@ -33,10 +34,10 @@ for item in meta[:12]:
     d = d.astype(np.float32)
     rp = engine.transcribe(d, language=None, initial_prompt=PRIME, beam_size=3)
     rn = engine.transcribe(d, language=None, initial_prompt=None, beam_size=3)
-    wp, wn = wer(item["text"], rp.text), wer(item["text"], rn.text)
+    wp, wn = wer(ref_text, rp.text), wer(ref_text, rn.text)
     wers_p.append(wp); wers_n.append(wn)
-    out.append({"file": item["file"], "wer_prime": round(wp,3), "wer_plain": round(wn,3)})
-    print(f'{item["file"]}: prime {wp:.1%} plain {wn:.1%}')
+    out.append({"file": fname, "wer_prime": round(wp,3), "wer_plain": round(wn,3)})
+    print(f'{fname}: prime {wp:.1%} plain {wn:.1%}')
 mp, mn = sum(wers_p)/len(wers_p), sum(wers_n)/len(wers_n)
 print(f"\nMEAN: prime {mp:.1%} vs plain {mn:.1%} (pre-change evidence: 10.6% vs 15.3%)")
 json.dump({"mean_prime": mp, "mean_plain": mn, "items": out},
