@@ -1,8 +1,8 @@
-# Technical Report — COMP6822001 Speech Recognition Final Project
+# Technical Report: COMP6822001 Speech Recognition Final Project
 
 **Project:** Real-Time Bilingual Meeting Transcription with Speaker Diarization
-**Course:** COMP6822001 — Speech Recognition, BINUS University
-**Deliverable type:** Final Project — Technical Report
+**Course:** COMP6822001 Speech Recognition, BINUS University
+**Deliverable type:** Final Project, Technical Report
 
 ---
 
@@ -10,70 +10,68 @@
 
 ### 1.1 Background
 
-Online meetings and lectures have become a primary mode of communication for
-university students and professionals in Indonesia. A characteristic feature of
-Indonesian online meetings is **code-switching**: speakers naturally mix
-Bahasa Indonesia and English within single sentences ("jadi basically kita perlu
-normalize database-nya dulu"). At the same time, typical meetings involve
-multiple participants whose voices arrive as one mixed audio stream, making it
-difficult to follow who said what — especially when joining late, reviewing, or
-when audio quality is imperfect.
+Most lectures and group meetings at university now happen online. In Indonesian
+online meetings, people rarely stick to one language. A typical sentence in a
+group project discussion sounds like "jadi basically kita perlu normalize
+database-nya dulu", mixing Bahasa Indonesia and English without thinking about
+it. Meetings also involve several people talking one after another, and when
+you join late or lose focus for a moment, there is no way to go back and check
+what was said.
 
 ### 1.2 Real-world problem
 
-Participants in online meetings frequently lose track of spoken content: they
-cannot take notes fast enough, cannot review what was said while they were
-distracted, and cannot easily attribute statements to speakers afterwards.
-Built-in captioning in conferencing tools does not label speakers, handles
-Indonesian–English code-switching poorly, and cannot be exported into a clean,
-speaker-attributed transcript for review.
+People in online meetings lose information all the time. Nobody can type notes
+as fast as people talk. If you get distracted for thirty seconds, whatever was
+said in those thirty seconds is simply gone. The captions built into meeting
+apps do not help much here. They do not say who is talking, they struggle
+badly when someone mixes Indonesian and English, and there is no way to export
+them into a transcript you can actually review later.
 
 ### 1.3 Target user
 
-The target users are **university students attending online lectures and
-group meetings who need a real-time, speaker-attributed transcript they can
-review during and after the session**. Concretely, the users recruited for
-testing were fellow BINUS students who regularly attend online classes and
-project meetings in mixed Indonesian/English.
+The target users are university students who attend online lectures and group
+meetings and want a transcript they can read during the session and review
+after it. For the user testing, the users were fellow BINUS students who
+regularly join online classes and project meetings where both Indonesian and
+English are used.
 
 ### 1.4 User problem
 
-- Spoken explanations cannot be re-read; missing a sentence means missing it
-  permanently.
-- Manual note-taking competes with listening and reduces comprehension.
-- Existing captions do not separate speakers and degrade on code-switched
-  speech.
+- Once a sentence is spoken, it is gone. You cannot re-read speech.
+- Taking notes while listening means doing two things badly at the same time.
+- Existing captions do not separate speakers and get much worse when people
+  mix languages.
 
 ### 1.5 Problem statement
 
-How can a locally-running real-time speech recognition system capture meeting
-audio, transcribe Indonesian/English speech with low latency, attribute text
-to speakers, and present it in a form that helps students follow and review
-meetings — without sending audio to external cloud services?
+The problem this project tries to answer is how to build a system that runs
+fully on the user's own laptop, captures meeting audio, transcribes Indonesian
+and English speech in real time, labels who said what, and presents it in a
+way that actually helps students follow and review meetings. No audio is
+allowed to leave the machine, both for privacy and because external speech
+APIs are not allowed in this project.
 
 ### 1.6 Project objectives
 
-1. Capture meeting audio digitally (WASAPI loopback) and the user's own
-   microphone simultaneously.
-2. Produce **partial transcription while speech is ongoing** and updated,
-   authoritative transcription when each utterance ends.
-3. Support Indonesian, English, and code-switched speech with a single local
-   model — no external speech recognition API.
-4. Attribute transcript segments to speakers using local speaker embeddings.
-5. Handle realistic conversation dynamics: turn changes without pauses,
-   noisy rooms, repetitive speech.
-6. Evaluate the system quantitatively (WER, latency) and with real users.
+1. Capture meeting audio digitally through the WASAPI loopback and capture
+   the user's own microphone at the same time.
+2. Show partial transcription while someone is still speaking, then replace
+   it with a finalized version when they finish.
+3. Handle Indonesian, English, and mixed speech with one local model.
+4. Label transcript segments by speaker using voice embeddings.
+5. Survive real conversation conditions, meaning fast turn changes without
+   pauses, noisy rooms, and repetitive speech.
+6. Evaluate everything with numbers (WER, latency) and with real users.
 
 ### 1.7 Project scope
 
-- Local inference only: all speech recognition and speaker embedding runs on
-  the user's machine. No external ASR API is used at any point.
-- Windows desktop application (WASAPI audio capture is Windows-specific).
-- Indonesian and English speech; other languages are handled opportunistically
-  by the multilingual model but are outside the evaluated scope.
-- The system transcribes and attributes speech; it does not perform speaker
-  *identification* (knowing who someone is) or speech source separation of
-  simultaneous overlapping talkers.
+The system runs entirely locally. No external speech recognition service is
+used anywhere. It is built for Windows because the audio capture depends on
+WASAPI. The evaluated languages are Indonesian and English. The multilingual
+model happens to handle other languages too, but that is outside what I
+evaluated. The system transcribes speech and groups it by voice. It does not
+identify who someone is by name, and it does not separate two people talking
+at exactly the same time.
 
 ---
 
@@ -81,88 +79,100 @@ meetings — without sending audio to external cloud services?
 
 ### 2.1 Concepts
 
-Speech recognition maps a continuous acoustic waveform to text. The raw signal
-is a sequence of air-pressure samples; in this system all audio is normalized
-to **mono 16 kHz float32** — 16,000 samples per second is sufficient for speech
-because nearly all speech information lives below 8 kHz (the Nyquist frequency
-of 16 kHz sampling).
+Speech recognition turns sound into text. The input is a waveform, meaning a
+long sequence of air pressure measurements. Everything in this system is
+normalized to mono 16 kHz float32. 16,000 samples per second is enough for
+speech because nearly all the information in speech sits below 8 kHz, and the
+Nyquist theorem says you need twice the highest frequency you care about.
 
-The waveform is transformed into a **log-mel spectrogram**: short overlapping
-windows (~25 ms) are Fourier-transformed and projected onto mel-scaled filter
-banks, producing a time×frequency representation that approximates human
-hearing. Modern ASR models consume this representation rather than raw audio.
+Before the neural network sees anything, the waveform gets converted into a
+log-mel spectrogram. The audio is chopped into short overlapping windows of
+about 25 ms, each window is Fourier-transformed, and the result is projected
+onto mel-scaled frequency bands. The mel scale roughly matches how human
+hearing works, so the model gets a time-frequency picture that emphasizes the
+frequencies we actually perceive.
 
 ### 2.2 ASR pipeline overview
 
-A complete pipeline consists of: capture → preprocessing (resampling,
-buffering) → voice activity detection → acoustic inference (the ASR model) →
-decoding to text → post-processing (segmentation, speaker attribution,
-presentation).
+A full pipeline looks like this. Audio is captured, resampled and buffered,
+voice activity detection decides where speech actually is, the ASR model runs
+inference on the speech segments, decoding produces text, and then
+post-processing handles things like segmentation, speaker attribution and
+display.
 
-### 2.3 Model families and the choice made
+### 2.3 Model families and why Whisper
 
-Three dominant neural ASR families exist:
+There are three main families of neural ASR models, and I looked at all three
+before choosing.
 
-- **CTC models** (e.g., wav2vec 2.0): frame-level classification with an
-  alignment-free loss. Fast and streaming-friendly, but almost all available
-  pretrained checkpoints are monolingual; a bilingual system would need two
-  models plus a language router — and routing fails exactly where it matters
-  here, inside code-switched sentences. CTC also lacks an internal language
-  model, so output is linguistically weaker.
-- **Transducers (RNN-T)**: genuinely streaming-native, but open multilingual
-  checkpoints are immature.
-- **Attention encoder-decoders (Whisper)**: the encoder transforms the
-  spectrogram into hidden representations; the decoder generates text tokens
-  autoregressively, attending over the encoder output. The decoder acts as an
-  internal language model, yielding strong grammatical output and — decisive
-  for this project — Whisper was trained multilingually with a shared
-  byte-pair vocabulary, so a single model transcribes Indonesian, English,
-  and mixed utterances without any routing.
+CTC models like wav2vec 2.0 classify each audio frame independently. They are
+fast and naturally fit streaming, but almost every available pretrained
+checkpoint is monolingual. A bilingual system would need two models plus some
+logic that decides which one handles each segment, and that logic breaks
+exactly where it matters most in this project, inside sentences that mix two
+languages. CTC also has no internal language model, so the output text is
+weaker linguistically.
 
-**Selected model: Whisper, specifically the `large-v3-turbo` variant**, run
-through **faster-whisper**. faster-whisper executes the identical weights with
-CTranslate2, an inference engine with operator fusion and quantization — the
-model architecture and outputs are unchanged; only speed (4-8×) and memory
-(~half) improve. Model size was chosen by measurement, not assumption (see
-Section 5.2): turbo achieved the best Indonesian WER (10.2%) with a real-time
-factor of 0.046, and since the GPU leaves ample headroom, accuracy — not
-speed — was the deciding constraint.
+Transducers (RNN-T) are genuinely designed for streaming, but open multilingual
+checkpoints are basically not available in usable quality.
+
+Attention encoder-decoder models, which is what Whisper is, work differently.
+The encoder turns the spectrogram into hidden representations, and the decoder
+generates text one token at a time while attending to the encoder output.
+Because the decoder reads its own previous output, it acts like a built-in
+language model, which makes the output much more grammatically natural. The
+decisive point for this project is that Whisper was trained multilingually
+with one shared vocabulary. A single model transcribes Indonesian, English,
+and mixed sentences without any routing logic at all.
+
+The model I use is `large-v3-turbo` running through faster-whisper.
+faster-whisper uses the exact same weights, just executed with CTranslate2
+instead of PyTorch, which makes it 4 to 8 times faster and halves the memory.
+The model itself does not change. The size was picked by measurement, not by
+guessing. Section 5.2 shows the benchmark. Turbo had the best Indonesian WER
+at 10.2% and ran at 20 times real-time speed, so accuracy was the deciding
+factor since speed was already more than enough.
 
 ### 2.4 Whisper architecture
 
-- **Encoder:** Transformer over log-mel spectrogram frames, producing acoustic
-  embeddings for a 30-second audio window.
-- **Decoder:** autoregressive Transformer that emits text tokens conditioned
-  on the encoder output and previously emitted tokens; special tokens select
-  the task (transcribe/translate) and language.
-- **Multitask training:** the same model performs transcription, translation,
-  language identification, and timestamp prediction — the last of which this
-  system exploits for word-level timestamps used in speaker-turn splitting.
+The encoder is a Transformer that reads the log-mel spectrogram of a 30-second
+audio window. The decoder is an autoregressive Transformer that emits text
+tokens one by one, conditioned on the encoder output and the tokens it already
+produced. Special tokens select the task and language. Whisper was trained on
+multiple tasks at once, including transcription, translation, language
+identification and timestamp prediction. The timestamp prediction turns out
+to be very useful in this project because word-level timing is what allows
+splitting transcripts at speaker changes.
 
-### 2.5 Model limitations motivating the system design
+### 2.5 Model limitations that shaped the design
 
-1. **Non-streaming:** Whisper processes fixed windows; it offers no partial
-  results. A custom streaming layer is therefore required (Section 3.3).
-2. **Hallucination under silence/noise:** given non-speech audio, the decoder
-   still produces fluent but fabricated text (e.g., the well-known subtitle
-   artifact "Terima kasih telah menonton!"). This mandates voice activity
-   detection and noise gating upstream.
-3. **Repetition loops:** on repetitive audio the autoregressive decoder can
-   fall into an attractor and repeat a phrase endlessly; decoding-level
-   mitigation is required (Section 4.4).
-4. **No speaker information:** the model outputs text only. Speaker
-   attribution requires a separate embedding model.
+Whisper has some limitations that directly caused design decisions in this
+system.
+
+First, it is not a streaming model. It processes fixed windows and gives no
+partial output, so a streaming layer had to be built around it. Second, it
+hallucinates when given silence or noise. Feed it non-speech audio and it
+will confidently produce fluent invented text, like the famous subtitle
+artifact "Terima kasih telah menonton!" that you see in YouTube subtitles.
+This is why voice activity detection and noise gating are mandatory, not
+optional. Third, the autoregressive decoder can fall into repetition loops on
+repetitive audio, where it emits the same phrase over and over. This actually
+happened in real use and needed a decoding-level fix. Fourth, Whisper outputs
+text only. It knows nothing about speakers, so speaker attribution needs a
+separate model entirely.
 
 ### 2.6 Speaker diarization fundamentals
 
-Speaker diarization answers "who spoke when". This system uses the standard
-modern approach of **speaker embeddings**: ECAPA-TDNN (a time-delay neural
-network with channel attention, trained on VoxCeleb for speaker verification)
-maps variable-length speech to a fixed 192-dimensional vector in which
-utterances by the same person cluster together regardless of what was said.
-Similarity is measured by cosine distance. Because meetings are streamed, the
-system clusters embeddings **online** with running centroids rather than using
-offline clustering over a completed recording.
+Diarization answers the question of who spoke when. The standard modern
+approach is speaker embeddings, and that is what this system uses. ECAPA-TDNN
+is a neural network trained on VoxCeleb for speaker verification. It takes
+speech of any length and outputs a fixed 192-dimensional vector. The important
+property is that two utterances from the same person end up close together in
+this space even if the content is completely different, while different people
+end up far apart. Similarity is measured with cosine distance. Because this
+system works on live streams rather than finished recordings, the embeddings
+are clustered online with running centroids instead of a one-shot offline
+clustering pass.
 
 ---
 
@@ -193,7 +203,7 @@ offline clustering over a completed recording.
         force-commit at 12 s for pause-free utterances
         bilingual decoder priming + anti-repetition decoding
               ▼ jobs (at most one in flight per channel)
-      InferenceWorker — single GPU thread
+      InferenceWorker, single GPU thread
         faster-whisper large-v3-turbo fp16 + word timestamps
         ECAPA-TDNN embedding per completed unit
         speaker-change analysis of long utterances:
@@ -211,80 +221,97 @@ offline clustering over a completed recording.
 
 ### 3.2 Audio streaming
 
-Two channels are captured independently at 100 ms cadence:
+Two channels are captured independently in 100 ms blocks.
 
-- **WASAPI loopback** taps the Windows output mix digitally: whatever the user
-  hears from the meeting is captured bit-exactly, with no room noise, no
-  dependence on speaker volume, and no extra hardware or virtual cables.
-- **Microphone** captures the user's own voice. Because this channel is by
-  definition the user, it is labeled "You" for free — a structural separation
-  of the two conversation sides even before diarization.
+The WASAPI loopback taps the Windows audio output digitally. Whatever the user
+hears from the meeting is captured exactly, with no room noise, no dependence
+on how loud the speakers are, and no extra hardware. The microphone captures
+the user's own voice, and since that channel is always the user, it gets the
+label "You" for free. This means the two sides of the conversation are
+structurally separated before diarization even does anything.
 
-Key platform behaviors discovered during testing and handled explicitly:
+Two platform behaviors caused real bugs during development and are worth
+explaining.
 
-1. WASAPI loopback delivers **zero frames — not silence-filled frames — while
-   the system is silent**. Since the VAD can only close an utterance after
-   consuming trailing silence, the capture thread fabricates silence blocks at
-   cadence whenever the hardware starves; otherwise finals would stall until
-   the next person started speaking.
-2. Two `PyAudio` instances in concurrent threads hard-crash the process on
-   this platform; microphone capture therefore uses the independent
-   `sounddevice` stack (Section 4.3).
+First, the WASAPI loopback delivers literally zero frames while the system is
+silent. Not frames filled with zeros, just nothing at all. This was a serious
+problem because the VAD can only close an utterance after it consumes enough
+trailing silence. When a speaker finished talking and the room went quiet, the
+final transcript of everything they just said would never appear until the
+next person started talking. The fix is that the capture thread fabricates
+silence blocks at the normal cadence whenever the hardware stops delivering.
+
+Second, running two PyAudio instances in two threads crashes the whole process
+on this machine. No Python traceback, just death within about 25 seconds, but
+only when both mic and loopback were active together. This is why the
+microphone uses sounddevice instead, which is a completely independent native
+library.
 
 ### 3.3 Real-time inference pipeline
 
-Whisper is not streaming-native, so streaming is implemented as a custom state
-machine per channel:
+Whisper is not built for streaming, so the streaming behavior is implemented
+as a custom state machine for each channel.
 
-1. **Window growth:** when the VAD signals speech onset, a window begins at
-   that sample and grows as speech continues. Because transcription always
-   starts at the utterance start, words are never cut mid-word at window
-   boundaries.
-2. **Progressive passes:** every ~1.2 s of accumulated new speech, the current
-   window is re-transcribed with a fast greedy (beam-1) decode and emitted as
-   a *partial*. Each successive partial is a revision of the whole utterance
-   so far, so text updates continuously while the user is speaking — the exact
-   workflow required by the project definition.
-3. **Final pass:** when the VAD detects the end of the utterance (450 ms of
-   trailing silence) the complete window is decoded once more with beam-3
-   search for maximum accuracy, and this text replaces the partial as the
-   authoritative transcript.
-4. **Backpressure:** at most one inference job per channel is in flight;
-   stale progressive jobs are cancelled when an utterance ends, so the GPU
-   never wastes time on hypotheses that can no longer be displayed.
-5. **Force-commit:** utterances longer than 12 s without a pause are committed
-   in pieces so latency stays bounded.
+When the VAD detects speech onset, a window opens at that exact sample and
+grows as long as the person keeps talking. Because every transcription starts
+from the beginning of the utterance, words are never cut in half at window
+edges. Every 1.2 seconds of new speech, the current window is retranscribed
+with a fast greedy decode and sent to the UI as a partial. Each partial is a
+fresh transcription of the whole utterance so far, so the text visibly updates
+while the person is still speaking. This is the workflow the project
+definition requires.
+
+When the VAD decides the utterance is over, meaning 450 ms of silence after
+speech, the full window is decoded one more time with beam-3 search, which is
+slower but more accurate. That result replaces the partial as the final text.
+Only one inference job per channel is allowed at a time, and leftover
+progressive jobs get cancelled when an utterance ends, so the GPU never wastes
+time computing text that can no longer be shown. If someone talks for more
+than 12 seconds without any pause, the utterance is force-committed in pieces
+so latency stays bounded.
 
 ### 3.4 Speaker attribution design
 
-- Each completed utterance (or sub-segment, see below) is embedded with
-  ECAPA-TDNN and clustered online against per-session voice centroids.
-- **Noise-resistant clustering:** new speakers require either *decisive
-  evidence* (a long, clean embedding matching no existing centroid even
-  weakly — measured separation: same voice bottoms out ~0.45 cosine,
-  different voices score 0.11–0.29) or *confirmation* (two independent
-  sightings within a time window). Overlapped or noisy embeddings cannot
-  spawn clusters on their own, which eliminates the "speaker explosion"
-  failure mode observed in early testing; total speakers are additionally
-  capped.
-- **Speaker-change detection inside continuous speech:** the VAD segments at
-  silence, but real turn changes often happen without a pause. Long
-  utterances are analyzed with sliding 2-second embedding windows; a speaker
-  change produces a sharp cosine-similarity dip across low-overlap window
-  pairs (measured 0.09–0.25 vs. a same-voice floor of ~0.43). Candidate
-  boundaries are verified with exact-slice embeddings and snapped to the
-  nearest micro-pause; the transcript text is then split at word timestamps
-  into one final segment per speaker turn.
+Every completed utterance gets embedded with ECAPA-TDNN and compared against
+the voices already seen in the session. The clustering logic went through
+several iterations because the naive version failed badly in real meetings.
+
+Originally every utterance that did not match an existing speaker simply
+created a new one. In real meetings this produced hundreds of phantom speakers
+because embeddings of overlapping speech and noise do not match anyone well.
+The current design is more careful. A new speaker can be created in two ways.
+If the embedding is long and clean and matches nobody even weakly, meaning
+cosine similarity below 0.3, that is treated as decisive evidence of a new
+voice, because measured data shows same-voice embeddings essentially never
+score that low while different voices sit at 0.11 to 0.29. Otherwise the
+embedding waits in a pending buffer and a speaker is only created when a
+second independent embedding matches it later. Anything unconfirmed gets a
+best-effort label from existing speakers, and the total number of speakers is
+hard-capped.
+
+The harder problem is turn changes without pauses. The VAD segments audio at
+silence, but in real conversation the next person often starts within a
+fraction of a second, so one VAD segment can contain two speakers. One
+embedding computed over such a segment is a blend of two voices and matches
+nobody correctly. The solution analyzes long utterances with sliding 2-second
+embedding windows. A speaker change shows up as a sharp drop in cosine
+similarity between windows that share little content. Measured values are 0.09
+to 0.25 at real changes versus a floor of about 0.43 for the same voice. Each
+candidate boundary then gets verified by comparing embeddings of the exact
+audio slices on both sides, and the boundary is snapped to the nearest
+micro-pause. The text is split at word timestamps so each piece becomes its
+own final segment with its own speaker.
 
 ### 3.5 Interface design
 
-The browser interface is built around the central UX insight that **silent
-success is indistinguishable from failure**: per-source waveform level meters
-stream at 10 Hz so the user can literally see their audio being captured;
-partial text renders in grey and locks to black on finalization; a state
-machine (loading → idle → starting → listening) makes system state explicit;
-speakers can be renamed inline and reset mid-session; transcripts export to
-TXT with timestamps and speaker names.
+The interface is built around one observation from early testing. When the
+first version had no audio feedback, pressing Start appeared to do nothing
+even when everything worked, because a system working correctly and a system
+doing nothing look exactly the same. The UI therefore shows live waveform bars
+for each audio source, updated ten times per second, so the user can literally
+see their audio arriving. Partial text renders in grey and locks to dark when
+finalized. Speakers can be renamed inline, the speaker set can be reset
+mid-session, and the transcript exports to TXT with timestamps and names.
 
 ---
 
@@ -302,39 +329,47 @@ TXT with timestamps and speaker names.
 
 ### 4.2 Frameworks and models
 
-- **faster-whisper large-v3-turbo** — ASR (~2.1 GB VRAM in fp16 together with
-  the embedder, leaving large headroom on the 8 GB card).
-- **Silero VAD** — neural voice activity detection on CPU.
-- **SpeechBrain ECAPA-TDNN** (`spkrec-ecapa-voxceleb`) — speaker embeddings.
-- **FastAPI + WebSocket** — event streaming to a vanilla-JS frontend.
+The ASR is faster-whisper large-v3-turbo in fp16. Together with the speaker
+embedder it uses about 2.1 GB of the 8 GB VRAM, so there is plenty of headroom
+left for the browser and meeting apps. Voice activity detection is Silero VAD
+running on CPU. Speaker embeddings come from SpeechBrain's ECAPA-TDNN
+checkpoint trained on VoxCeleb. The server is FastAPI with a WebSocket pushing
+events to a plain JavaScript frontend with no build tooling.
 
 ### 4.3 Technical decisions and their reasons
 
 | Decision | Reason | Alternative rejected |
 |---|---|---|
-| WASAPI loopback capture | Digital, noise-free, zero meeting setup | Mic-hears-speaker (noise), virtual audio cable (extra install) |
-| sounddevice for mic + PyAudioWPatch for loopback | Two `PyAudio` instances in concurrent threads hard-crash (verified: process dies within 25 s, no traceback) | Single shared PyAudio instance (verified crash) |
-| Custom streaming state machine | Full control of latency/quality trade-off; explainable at demo | whisper_streaming library (black box) |
-| Greedy beam-1 partials + beam-3 finals | Partial latency drops to ~0.7 s while final accuracy is preserved | Uniform beam search (slow partials) |
-| Bilingual decoder priming | Measured code-switch WER improvement 15.3% → 10.6% | Per-utterance language locking (fragile) |
-| repetition_penalty 1.1 + loop collapse | Breaks decoder repetition loops; measured WER-neutral on clean speech (16.8% vs 17.7%) | None (bug was user-visible) |
-| ECAPA-TDNN + online clustering | Streaming-stable labels; open checkpoint | pyannote diarization (offline-oriented; labels jump; gated model) |
-| Confirmation-based cluster creation | Noise can never explode the speaker count | Immediate creation (produced hundreds of phantom speakers in real use) |
+| WASAPI loopback capture | Digital quality, no noise, nothing to install | Mic listening to speakers (noisy), virtual audio cable (extra setup) |
+| sounddevice for mic, PyAudioWPatch for loopback | Two PyAudio instances in two threads crash the process, verified | Sharing one PyAudio instance (verified crash) |
+| Custom streaming state machine | Full control over latency and quality, and I can explain every line at the demo | whisper_streaming library (black box) |
+| Greedy beam-1 for partials, beam-3 for finals | First partial arrives in about 0.7 s while final accuracy is unchanged | Uniform beam search (partials too slow) |
+| Bilingual initial prompt | Measured WER improvement 15.3% to 10.6% on code-switched speech | Locking the language per utterance (fragile) |
+| repetition_penalty 1.1 plus loop truncation | Breaks decoder repetition loops, measured WER-neutral on normal speech (16.8% vs 17.7%) | Leaving the bug (user-visible) |
+| ECAPA-TDNN plus online clustering | Stable labels in streaming, open checkpoint, no tokens needed | pyannote diarization (offline-oriented, jumping labels, gated model) |
+| Confirmation-based cluster creation | Noise can no longer create phantom speakers | Immediate creation (produced hundreds of speakers in real use) |
 
-### 4.4 Notable implementation challenges
+### 4.4 Implementation challenges worth mentioning
 
-1. **Loopback starvation (described in 3.2)** — found because finals never
-   arrived after speech stopped in real use.
-2. **Hallucination on noise floor:** microphone hiss at -60 dB occasionally
-   triggered the neural VAD and Whisper filled the "utterance" with fluent
-   fabrications; fixed with an adaptive per-channel noise-floor gate.
-3. **Silence-contaminated embeddings:** embeddings computed over windows
-   containing trailing silence are numerically unstable and initially faked
-   speaker changes at every pause; fixed with speech-fraction gating and
-   two-stage verification.
-4. **Repetition feedback loop:** early designs fed recent transcript text back
-   as decoder context, amplifying any repetition; the prompt composition was
-   redesigned and a truncation safety net added.
+The loopback starvation problem was already described in 3.2. Three others are
+worth noting.
+
+Microphone hiss at around -60 dB occasionally triggered the neural VAD even
+when nobody was speaking, and Whisper then filled those fake utterances with
+fluent hallucinated text. The fix is an adaptive noise gate that tracks the
+noise floor of each channel and zeroes out blocks that never rise above it.
+
+Embeddings computed over windows that contain trailing silence turned out to
+be numerically unstable. During speaker-change calibration, same-voice audio
+produced similarity dips as deep as real speaker changes simply because quiet
+windows embedded as garbage. This took energy gating plus a verification stage
+to fix properly.
+
+The repetition loop bug had a sneaky cause. Early versions fed recent
+transcript text back into the decoder as context, so once a small repetition
+appeared, the next prompt contained that repetition, which made the decoder
+repeat it more, which fed back again. Fixing the prompt composition mattered
+as much as the decoding penalty.
 
 ---
 
@@ -342,19 +377,20 @@ TXT with timestamps and speaker names.
 
 ### 5.1 Datasets and samples
 
-- **FLEURS** (Google, CC-BY) Indonesian and English test clips — studio-quality
-  read speech, used for baseline accuracy and noise/overlap conditions.
-- **Synthesized code-switching samples** (12 sentences mixing Indonesian and
-  English technical vocabulary, generated with a local TTS voice) — used for
-  the decoder-priming experiment. Limitation: synthetic prosody; human-recorded
-  code-switched samples are identified as future work.
-- **Concatenated multi-speaker clips** constructed from distinct FLEURS
-  readers — ground-truth speaker-change calibration with known boundaries.
+Three kinds of audio were used. FLEURS (Google, CC-BY) Indonesian and English
+test clips are studio-quality read speech and form the baseline. Twelve
+code-switching sentences mixing Indonesian and English technical vocabulary
+were synthesized with a local TTS voice for the priming experiment. This is a
+known limitation since synthetic prosody is not the same as how people really
+mix languages, and human recordings are planned as follow-up verification.
+Multi-speaker clips were constructed by concatenating different FLEURS readers,
+which gives exact ground truth for speaker-change calibration.
 
-### 5.2 Model selection benchmark (baseline evidence)
+### 5.2 Model selection benchmark
 
-WER (lower is better) on FLEURS Indonesian and English, RTF = real-time factor
-(inference time / audio duration; lower is faster). 10 clips per language.
+WER on FLEURS Indonesian and English test clips, 10 clips per language. RTF is
+the real-time factor, meaning inference time divided by audio duration. Lower
+is better for both.
 
 | Model | Indonesian WER | English WER | RTF |
 |---|---|---|---|
@@ -364,125 +400,130 @@ WER (lower is better) on FLEURS Indonesian and English, RTF = real-time factor
 | medium | 10.9% | 6.4% | 0.068 |
 | **large-v3-turbo** | **10.2%** | 7.8% | **0.046** |
 
-Indonesian is dramatically harder than English at every model size, so it is
-the binding constraint; large-v3-turbo wins Indonesian outright while running
-at 20× real-time speed. Medium is marginally better on English but worse on
-Indonesian and slower — turbo was selected.
+Two things stand out in this table. Indonesian is much harder than English at
+every size, which makes it the constraint that matters. And since even the
+biggest model runs twenty times faster than real-time on this GPU, speed was
+never the issue. Turbo wins Indonesian outright and that decided the choice.
+Medium is slightly better on English but worse on Indonesian and slower, so
+there was no reason to pick it.
 
 ### 5.3 Experimental conditions
 
-Baseline: clean FLEURS Indonesian speech, production configuration
-(large-v3-turbo, beam-3, bilingual priming). n = 10 clips per condition.
+The baseline is clean FLEURS Indonesian speech in the production configuration
+with turbo, beam-3 and bilingual priming. 10 clips per condition.
 
-| Condition | Mean WER | Interpretation |
+| Condition | Mean WER | What it means |
 |---|---|---|
 | Baseline (clean) | 10.2% | reference performance |
-| E1: noise SNR 20 dB | 10.4% | light noise: negligible degradation |
-| E2: noise SNR 10 dB | 12.0% | moderate noise: graceful degradation |
-| E3: noise SNR 0 dB | 30.6% | loud noise: severe degradation |
-| E4: two simultaneous overlapping speakers | 85.3% | **critical measured limitation** |
+| E1 noise SNR 20 dB | 10.4% | light noise barely matters |
+| E2 noise SNR 10 dB | 12.0% | moderate noise, graceful degradation |
+| E3 noise SNR 0 dB | 30.6% | loud noise, severe degradation |
+| E4 two overlapping speakers | 85.3% | critical limitation, see Section 7 |
 
-Degradation under noise is graceful until SNR collapses; simultaneous overlap
-is the system's dominant failure mode (discussed in Section 7).
+Noise degrades the system gracefully until the SNR collapses. Overlapping
+speech is by far the worst condition and this is discussed honestly in the
+discussion section.
 
 ### 5.4 Code-switching experiment
 
-12 synthesized Indonesian–English code-switched sentences, same model:
+12 synthesized Indonesian-English mixed sentences, same model for both runs.
 
-| Decoding | Mean WER |
+| Decoding setup | Mean WER |
 |---|---|
 | Auto language detection, no priming | 15.3% |
-| Bilingual `initial_prompt` priming | **10.6%** |
+| Bilingual initial prompt | **10.6%** |
 
-Mechanism: when the decoder settles on Indonesian it re-spells English words
-phonetically ("basically" → "basikali"); priming with a mixed-language prompt
-biases the token distribution toward preserving Latin-script English tokens.
-A re-verification after anti-repetition decoding was introduced still shows
-the priming advantage (16.0% vs 18.5%), confirming the improvement is robust
-across decoding configurations.
+The mechanism behind this is interesting. When the decoder commits to
+Indonesian, it respells English words phonetically, so "basically" comes out
+as "basikali" and "database" as "data base". A mixed-language initial prompt
+biases the token distribution enough that English words stay in Latin script.
+After the anti-repetition decoding was added later, I re-ran this experiment
+to make sure the improvement survived, and it did (16.0% versus 18.5%).
 
 ### 5.5 Real-time performance
 
-Measured with an offline streaming harness feeding audio at realistic speed
-through the production pipeline:
+Latency was measured with a streaming harness that feeds audio at realistic
+speed through the real production pipeline.
 
-| Metric | Value | How measured |
+| Metric | Value | How it was measured |
 |---|---|---|
-| Time to first partial after speech onset | ~0.66 s | streaming harness timestamping |
-| Partial updates per typical utterance | 7–11 | partial events counted per clip |
-| Speech-end → final transcript | ~0.43–0.5 s mean | finalization latency instrumentation |
-| RTF (inference throughput) | 0.046 | total inference time / audio time |
-| VRAM occupied (ASR + embedder) | ~2.1 GB / 8 GB | nvidia-smi during capture |
+| Time to first partial after speech starts | about 0.66 s | timestamps in the streaming harness |
+| Partial updates per typical utterance | 7 to 11 | counted partial events per clip |
+| Speech end to final transcript | 0.43 to 0.5 s mean | finalization latency instrumentation |
+| RTF | 0.046 | total inference time over audio time |
+| VRAM usage, ASR plus embedder | about 2.1 GB of 8 GB | nvidia-smi during capture |
 
-The system satisfies the operational definition of real-time: partial
-transcription appears and updates while speech is ongoing, and the finalized
-utterance lands about half a second after the speaker stops.
+This meets the project definition of real-time comfortably. Text appears while
+the person is still talking, updates continuously, and the final version lands
+about half a second after they stop.
 
 ### 5.6 Speaker attribution evaluation
 
-- **Clustering consistency:** re-playing the same voice mid-conversation
-  re-joins the original speaker (cosine 0.996 on test clips); a clean
-  three-person simulated conversation yields exactly three clusters.
-- **Noise robustness:** bursts of noise/overlap-corrupted embeddings produce
-  zero phantom speakers under the confirmation rule (previously: dozens in
-  real meetings).
-- **Speaker-change detection calibration** (concatenated distinct voices with
-  known ground-truth boundaries): exactly one boundary detected per transition,
-  error 0.03–0.9 s depending on pair; same-voice negative controls produce
-  zero false positives.
-- **End-to-end verification through real hardware:** two voices concatenated
-  with a 100 ms junction (far below the VAD hangover) played through the
-  speakers and captured via WASAPI loopback yielded two split final segments
-  with two distinct correct speaker labels.
+Clustering consistency was tested by replaying the same voice in the middle of
+other speakers, and the embedding rejoined the correct speaker with cosine
+similarity 0.996. A clean simulated three-person conversation produces exactly
+three clusters. Noise bursts that the old logic would have turned into nine
+phantom speakers now produce zero.
+
+Speaker-change detection was calibrated against concatenated clips with known
+boundaries. Every true transition produced exactly one detected boundary with
+errors between 0.03 and 0.9 seconds depending on the voice pair, and same-voice
+control clips produced zero false positives. The end-to-end test matters most
+though. Two voices concatenated with only a 100 ms gap, which is far below what
+the VAD can split, were played through actual speakers and captured through the
+real loopback. The system produced two final segments with two different
+correct speaker labels.
 
 ### 5.7 Error analysis
 
 | Reference | System output | Error type | Pattern |
 |---|---|---|---|
-| basically | basikali | substitution | phonetic re-spelling of English inside Indonesian utterances (mitigated by priming) |
-| Jerman | Cerman | substitution | consonant confusion, proper noun |
-| database | data base | segmentation | compound splitting, domain term |
-| (silence, room noise) | Terima kasih telah menonton! | insertion/hallucination | classic Whisper silence hallucination before noise gating |
-| (two overlapping speakers) | single garbled sentence | merging | overlap failure mode |
-| (Indonesian clip) | detected language: jw (Javanese) | misidentification | short-clip language-ID confusion between related languages |
+| basically | basikali | substitution | phonetic respelling of English inside Indonesian, mitigated by priming |
+| Jerman | Cerman | substitution | consonant confusion on a proper noun |
+| database | data base | segmentation | compound split, domain term |
+| (silence, room noise) | Terima kasih telah menonton! | insertion | classic Whisper hallucination, fixed by noise gating |
+| (two overlapping speakers) | one garbled sentence | merging | the overlap failure mode |
+| (Indonesian clip) | language detected as Javanese | misidentification | confusion between related languages on short clips |
 
-Error patterns concentrate on: (1) domain terminology and proper nouns,
-(2) code-switch boundary words, (3) simultaneous overlap, (4) very short
-utterances whose language and speaker evidence is inherently thin.
+The errors cluster into a few clear patterns. Domain terms and proper nouns
+are the hardest vocabulary. Code-switch boundaries cause respelling artifacts.
+Simultaneous overlap is in a failure class of its own. Very short utterances
+are unreliable for both language detection and speaker embedding simply
+because there is so little evidence in them.
 
 ---
 
 ## 6. User Testing
 
-> **NOTE FOR THE STUDENT: this section must be completed with real data after
-> conducting user testing with at least 5 target users. The form explicitly
-> prohibits fabricated user data (section 21.6-21.7). Use
-> `docs/USER_TESTING_KIT.md` for the procedure and questionnaire. Everything
-> below in this section is a template — replace every bracketed item with real
-> observations.**
+> **NOTE: this section must be completed with real data after user testing
+> with at least 5 target users. The form explicitly prohibits fabricated user
+> data in sections 21.6 and 21.7. Use docs/USER_TESTING_KIT.md for the
+> procedure and questionnaire. Everything below is a template and every
+> bracketed item needs real observations.**
 
 ### 6.1 Target users and characteristics
 
-Target users: university students who regularly attend online lectures/meetings
-in mixed Indonesian/English. [Fill: number of users, their year/major, how they
-were recruited, and how each matches the target-user definition.]
+The target users are university students who regularly attend online lectures
+and meetings in mixed Indonesian and English. [Fill in the number of users,
+their year and major, how they were recruited, and why each one fits the
+target user definition.]
 
 ### 6.2 Testing scenario and tasks
 
-[Fill — suggested tasks, from the testing kit:]
+[Fill in. Suggested tasks from the testing kit are below.]
 
-1. Start the application, verify audio is captured (waveform bars), and speak
-   a few sentences — is your speech transcribed and labeled "You"?
-2. Play a 3-minute recorded lecture segment or join a meeting; observe the
+1. Start the application, check that the waveform bars move when you speak,
+   and say a few sentences. Does your speech appear with the label "You"?
+2. Play a 3-minute recorded lecture segment or join a real meeting. Watch the
    partial transcription while speech is ongoing.
-3. During playback, have a second person speak; observe speaker separation
-   and rename a speaker.
-4. Export the transcript and review it for readability.
+3. Have a second person speak during playback. Watch whether the speakers
+   separate, then rename one of them.
+4. Export the transcript and read it. Can you follow the conversation?
 
 ### 6.3 Procedure and method
 
-[Fill: where testing took place, observed or unobserved, questionnaire +
-short interview; include the questionnaire in an appendix.]
+[Fill in where testing happened, whether sessions were observed, and how
+feedback was collected. Include the questionnaire in an appendix.]
 
 ### 6.4 User evaluation results
 
@@ -496,77 +537,74 @@ short interview; include the questionnaire in an appendix.]
 
 ### 6.5 Qualitative feedback
 
-[Fill: direct quotes or paraphrases per user — what helped, what confused,
-what broke, what they wanted. Note in particular anything about: perceived
-latency, readability of partial vs final text, speaker labels, device
-selection, the waveform feedback.]
+[Fill in direct quotes or paraphrases per user. What helped, what confused
+them, what broke, what they wished for. Pay attention to anything they say
+about latency, the difference between grey partial and final text, speaker
+labels, device selection, and the waveform feedback.]
 
 ---
 
 ## 7. Discussion
 
-### 7.1 Strengths (supported by evidence)
+### 7.1 Strengths
 
-1. **Genuine real-time behavior** — partials within ~0.7 s of speech onset and
-   continuous revision; finalization ~0.5 s after the speaker stops. This is
-   the defining requirement and it is met with margin.
-2. **Strong bilingual accuracy for a fully local system** — 10.2% Indonesian
-   WER, and the code-switching mitigation measurably works (15.3% → 10.6%).
-3. **Graceful noise degradation** — light and moderate noise barely affect
-   accuracy (10.4% / 12.0%).
-4. **Speaker attribution that survives real conversation dynamics** — fast
-   no-pause turn changes are split and correctly attributed end-to-end, and
-   the clustering no longer explodes under noise.
-5. **Transparent UX** — users can see capture working before believing it
-   (level meters), which user testing [will confirm / confirmed — update].
+The system is genuinely real-time, which was the core requirement. First
+partials arrive about 0.7 seconds after someone starts talking and the text
+keeps revising while they speak. Finals land about half a second after they
+stop. Accuracy is strong for something running fully on a laptop. 10.2%
+Indonesian WER with a working code-switching mitigation, and noise up to
+moderate levels barely affects it. Speaker attribution now survives the
+conditions of real conversation. Fast turn changes without pauses get split
+and labeled correctly, and the clustering no longer explodes into phantom
+speakers when the audio gets messy. The interface also turned out to matter
+more than expected. Being able to see the audio levels move removes the
+guessing about whether anything is working at all.
 
-### 7.2 Weaknesses (supported by evidence)
+### 7.2 Weaknesses
 
-1. **Simultaneous overlapping speech — 85.3% WER.** This is the dominant
-   technical limitation. The architecture fundamentally transcribes a single
-   mixed stream; separating simultaneous talkers requires a different class
-   of model (speech separation, e.g. ConvTasNet-style) upstream — identified
-   as future work rather than solved, because bolting on a separation model
-   would change the latency and accuracy envelope of the whole system.
-2. **Hard noise (SNR 0 dB) triples the error rate** — expected for a model
-   without denoising front-end; a lightweight denoiser is a candidate
-   improvement.
-3. **Short utterances carry weak evidence** — very brief turns yield
-   unreliable embeddings and language identification, so their speaker
-   attribution is the least trustworthy part of the output.
-4. **Speaker-change boundary precision is bounded** — detection localizes
-   within a fraction of a second; occasionally the first word of a new
-   speaker attaches to the previous speaker's segment. Attribution stays
-   correct; text alignment is what degrades.
-5. **Synthetic code-switch evaluation** — the priming experiment used TTS
-   speech; human-recorded code-switched speech may behave somewhat
-   differently and is planned as a verification extension.
+The dominant weakness is simultaneous overlapping speech at 85.3% WER. This is
+architectural. The system transcribes one mixed audio stream, and when two
+people talk at the exact same time, separating them requires a different class
+of model entirely, something like ConvTasNet doing speech separation upstream.
+I decided to document this as a limitation rather than bolt on a separation
+model, because that would change the latency and accuracy characteristics of
+everything else and there was no time to validate it properly.
+
+Hard noise at 0 dB SNR triples the error rate, which is expected without a
+denoising front-end. Very short utterances are unreliable for speaker
+attribution because a one-second embedding just does not carry enough voice
+information. Speaker-change boundaries are accurate within a fraction of a
+second but not exact, so sometimes the first word of a new speaker ends up
+attached to the previous speaker's segment. The attribution itself is still
+right, it is the text alignment that suffers. Finally, the code-switching
+evaluation used synthetic TTS speech, and real human mixing may behave
+differently. That verification is planned but not yet done.
 
 ### 7.3 Combined interpretation with user feedback
 
-> **[Fill after user testing]** — the form requires explicitly connecting user
-> feedback with system evaluation. Example pattern to follow with real data:
-> "Users reported X about latency/accuracy/speaker labels; this agrees with /
-> contrasts with the measured result Y; therefore the combined evidence
-> indicates Z is a strength/weakness."
+> **[Fill in after user testing]** The form requires connecting user feedback
+> with the technical evaluation explicitly. A pattern to follow with real data
+> looks like this. Users reported X about latency or accuracy or speaker
+> labels. This agrees with or contrasts with the measured result Y. Together
+> the evidence indicates Z is a strength or a weakness.
 
 ### 7.4 Iteration driven by real usage
 
-A substantial part of the final system behavior originates in failures
-observed during actual use rather than in initial design: endless repetition
-loops, speaker-count explosion, missing finals when rooms went silent, and
-hallucinated phantom transcripts on mic hiss were all found through real usage
-and fixed with measured verification. This failure-driven iteration is itself
-documented evidence of the engineering process.
+A lot of the final system behavior came from failures found in actual use
+rather than from the initial design. Endless repetition loops, the speaker
+count explosion, missing final transcripts when rooms went silent, and phantom
+hallucinated transcripts from microphone hiss were all discovered by using the
+system, not by reading documentation. Each one was fixed and then verified
+with measurements before being accepted. This failure-driven loop ended up
+being one of the most instructive parts of the project.
 
-### 7.5 Limitations of evaluation
+### 7.5 Limitations of the evaluation itself
 
-- Technical evaluation uses read speech (FLEURS); spontaneous meeting speech
-  is harder.
-- Sample sizes are small (10-12 clips per condition) — adequate for comparing
-  conditions, not for tight confidence intervals.
-- Speaker-change calibration used concatenated clips, not spontaneous
-  multi-speaker recordings.
+The technical evaluation uses read speech from FLEURS, and spontaneous meeting
+speech is harder. Sample sizes are 10 to 12 clips per condition, enough to
+compare conditions against each other but not enough for tight confidence
+intervals. The speaker-change calibration used concatenated clips rather than
+spontaneous multi-speaker recordings.
 
 ---
 
@@ -574,54 +612,54 @@ documented evidence of the engineering process.
 
 ### 8.1 Main findings
 
-1. A fully local, real-time bilingual transcription system with speaker
-   diarization is practical on a consumer laptop GPU: ~0.7 s to first partial,
-   ~0.5 s finalization latency, 10.2% Indonesian WER, using 2.1 GB of 8 GB
-   VRAM.
-2. Indonesian is measurably harder than English for every model size, and
-   accuracy — not speed — is the correct model-selection criterion on modern
-   hardware.
-3. The dominant failure mode is simultaneous overlap (85.3% WER), not noise
-   or code-switching; the latter two are either graceful or mitigable.
-4. Most production-critical defects surfaced only in real usage (loopback
-   starvation, repetition loops, speaker explosion, noise-floor
-   hallucinations) — reinforcing the necessity of end-to-end verification
-   over component-level testing alone.
-5. Decoder priming is a cheap, effective code-switching mitigation
-   (15.3% → 10.6% WER) discovered through experimentation.
+A fully local real-time bilingual transcription system with speaker
+diarization is practical on a consumer laptop GPU. The measured numbers are
+0.7 seconds to first partial, about half a second finalization latency, 10.2%
+Indonesian WER, and 2.1 GB of VRAM out of 8 GB. Indonesian turned out to be
+measurably harder than English at every model size, which made accuracy rather
+than speed the right criterion for picking a model. The worst failure mode is
+simultaneous overlap, not noise and not code-switching. Most of the critical
+bugs only appeared in real usage, which reinforced for me why end-to-end
+verification matters more than testing components in isolation. The bilingual
+priming experiment showed that a one-line prompt change can cut code-switching
+errors by almost a third, and that fell out of actually measuring things
+rather than guessing.
 
 ### 8.2 Achievement of objectives
 
-All objectives in Section 1.6 are met: dual-channel digital capture, partial
-transcription during speech, bilingual local inference without external APIs,
-speaker attribution including no-pause turn changes, quantitative evaluation
-across baseline and experimental conditions. [Add: user-testing confirmation
-once Section 6 is complete.]
+The objectives in Section 1.6 are met. Dual-channel digital capture works,
+partial transcription appears during speech, everything runs locally with no
+external API, speakers are attributed correctly even across fast turn changes,
+and the quantitative evaluation covers baseline and experimental conditions.
+[Add user testing confirmation here once Section 6 is complete.]
 
 ### 8.3 Future improvements
 
-- Speech separation front-end for overlapping talkers.
-- Denoising front-end for low-SNR robustness.
-- Human-recorded code-switching evaluation set.
-- Speaker enrollment (name voices once, recognize them across sessions).
-- Retroactive speaker-label correction when a pending voice confirms.
+The clearest improvement would be a speech separation front-end for
+overlapping talkers, since that is the measured dominant failure. A denoising
+stage would help low-SNR robustness. The code-switching experiment should be
+repeated with human recordings instead of TTS. Speaker enrollment, where the
+system learns a voice once and recognizes it in future sessions, would make
+the attribution much more useful for recurring meetings. Retroactive speaker
+correction, fixing the label of an earlier segment once a pending voice gets
+confirmed, is already designed but not yet implemented.
 
 ---
 
-## Appendix A — AI Usage Log
+## Appendix A. AI Usage Log
 
 | No. | AI Tool | Purpose | Prompt/Instruction Summary | Output Used | Student Verification |
 |---|---|---|---|---|---|
-| 1 | Devin (SWE agent) | Architecture design | Described the bilingual meeting-transcription concept; asked for architecture options | Dual-channel capture, VAD segmentation, custom streaming, embedding clustering | Compared against whisper_streaming literature; checked each component against form requirements before accepting |
-| 2 | Devin | Streaming core implementation | Implement growing-window retranscription + final pass | backend/streaming_asr.py | Offline simulation harness: verified partial events appear during speech and final WER unaffected; rejected first version when throttling race appeared |
-| 3 | Devin | Capture layer | Implement WASAPI loopback + mic capture | backend/audio_capture.py | Hardware loopback test with known audio; discovered zero-frames-when-silent and dual-instance crash experimentally, then required re-implementation |
-| 4 | Devin | Model selection | Benchmark 5 Whisper sizes on FLEURS id/en | benchmark harness + JSON evidence | Ran benchmark; inspected per-clip rows; independently spotted the Javanese misdetection anomaly |
-| 5 | Devin | Code-switch mitigation | Investigate 50% WER on code-switched sample | bilingual initial_prompt priming | A/B measured on 12 clips (15.3% → 10.6%); re-verified after later decoding changes |
-| 6 | Devin | Repetition-loop fix | User-reported endless repetition | prompt redesign + repetition penalty + truncation | Unit tests on looped and normal text; controlled WER comparison showed no regression before accepting |
-| 7 | Devin | Speaker-explosion fix | User-reported hundreds of speakers | confirmation-based clustering | Synthetic noise-burst and 3-person tests; verified count invariant before accepting |
-| 8 | Devin | Speaker-change detection | User-identified no-pause turn changes | sliding-window dip detection + verification | Calibrated against ground-truth concatenations incl. same-voice negative controls; end-to-end hardware verification through real loopback |
-| 9 | Devin | UI implementation | User feedback: "pressed start and nothing happens" | level metering, state machine, toggle redesign | End-to-end websocket test counting level events; device enumeration tests |
-| 10 | Devin | Report drafting assistance | Generate report from verified evidence | this document's structure and drafts | All quantitative claims cross-checked against experiments/results JSONs; user-testing sections left unfilled pending real data |
+| 1 | Devin (SWE agent) | Architecture design | Described the bilingual meeting transcription concept and asked for architecture options | Dual-channel capture, VAD segmentation, custom streaming, embedding clustering | Compared against whisper_streaming literature and checked each component against form requirements before accepting |
+| 2 | Devin | Streaming core implementation | Implement growing-window retranscription and final pass | backend/streaming_asr.py | Offline simulation harness verified partial events appear during speech; rejected first version when a throttling race appeared |
+| 3 | Devin | Capture layer | Implement WASAPI loopback and mic capture | backend/audio_capture.py | Hardware loopback test with known audio; discovered the zero-frames-when-silent behavior and the dual-instance crash experimentally, then required reimplementation |
+| 4 | Devin | Model selection | Benchmark 5 Whisper sizes on FLEURS id/en | benchmark harness plus JSON evidence | Ran the benchmark and inspected per-clip rows; independently spotted the Javanese misdetection anomaly |
+| 5 | Devin | Code-switch mitigation | Investigate 50% WER on a code-switched sample | bilingual initial prompt priming | A/B measured on 12 clips, 15.3% down to 10.6%, and re-verified after later decoding changes |
+| 6 | Devin | Repetition loop fix | User-reported endless repetition in finals | prompt redesign, repetition penalty, truncation | Unit tests on looped and normal text plus a controlled WER comparison showing no regression before accepting |
+| 7 | Devin | Speaker explosion fix | User-reported hundreds of speakers | confirmation-based clustering | Synthetic noise burst and three-person tests, verified the count invariant before accepting |
+| 8 | Devin | Speaker change detection | User-identified no-pause turn changes | sliding window dip detection with verification | Calibrated against ground-truth concatenations including same-voice negative controls, plus end-to-end hardware verification through the real loopback |
+| 9 | Devin | UI implementation | User feedback that pressing Start appeared to do nothing | level metering, state machine, toggle redesign | End-to-end websocket test counting level events, device enumeration tests |
+| 10 | Devin | Report drafting assistance | Generate report from verified evidence | structure and drafts of this document | All quantitative claims cross-checked against the experiments/results JSONs; user testing sections deliberately left unfilled pending real data |
 
 ## AI Usage Declaration
 
@@ -631,16 +669,16 @@ once Section 6 is complete.]
 > experimental results, analysis, user testing, and conclusions presented in
 > this report.
 
-## Appendix B — Required evidence checklist
+## Appendix B. Required evidence checklist
 
 | Required evidence | Where |
 |---|---|
-| Application screenshots | **[Student: capture and insert — main UI, partial rendering, speaker rename, level meters]** |
+| Application screenshots | **[Student: capture and insert. Main UI while transcribing, partial vs final text, speaker rename, level meters]** |
 | System architecture diagram | Section 3.1 |
-| Experimental results | Sections 5.2-5.4 + `experiments/results/*.json` |
+| Experimental results | Sections 5.2 to 5.4 plus experiments/results JSON files |
 | Transcription examples | Section 5.7 |
-| WER results | Sections 5.2-5.4 |
+| WER results | Sections 5.2 to 5.4 |
 | Latency measurement | Section 5.5 |
-| Speaker-change calibration | Section 5.6 |
+| Speaker change calibration | Section 5.6 |
 | User testing results | Section 6 (pending) |
-| User feedback + analysis | Sections 6.5, 7.3 (pending) |
+| User feedback and analysis | Sections 6.5, 7.3 (pending) |
