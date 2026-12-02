@@ -4,6 +4,26 @@
 **Course:** COMP6822001 Speech Recognition, BINUS University
 **Deliverable type:** Final Project, Technical Report
 
+## Abstract
+
+Online meetings in Indonesia mix Indonesian and English constantly, and
+whatever is spoken is gone the moment it is said. This project builds a
+meeting transcription system that runs fully on a consumer laptop, captures
+meeting audio digitally through the Windows audio loopback together with the
+user's microphone, and produces partial transcription while people are still
+speaking. Whisper large-v3-turbo is wrapped in a custom streaming layer that
+retranscribes a growing window for partials and finalizes each utterance when
+it ends, while speaker embeddings with noise-resistant online clustering
+attribute text to speakers, including fast turn changes that happen without
+any pause. Measured results on this machine are 0.66 seconds to first
+partial, about half a second finalization latency, 10.2% Indonesian WER, and
+a code-switching improvement from 15.3% to 10.6% WER through bilingual
+decoder priming. The dominant measured weakness is simultaneous overlapping
+speech at 85.3% WER. Everything runs locally with no external speech API.
+
+*Index Terms* — speech recognition, real-time transcription, speaker
+diarization, code-switching, Whisper, meeting transcription
+
 ---
 
 ## 1. Introduction
@@ -105,7 +125,7 @@ display.
 There are three main families of neural ASR models, and I looked at all three
 before choosing.
 
-CTC models like wav2vec 2.0 classify each audio frame independently. They are
+CTC models like wav2vec 2.0 [2] classify each audio frame independently. They are
 fast and naturally fit streaming, but almost every available pretrained
 checkpoint is monolingual. A bilingual system would need two models plus some
 logic that decides which one handles each segment, and that logic breaks
@@ -113,10 +133,10 @@ exactly where it matters most in this project, inside sentences that mix two
 languages. CTC also has no internal language model, so the output text is
 weaker linguistically.
 
-Transducers (RNN-T) are genuinely designed for streaming, but open multilingual
+Transducers (RNN-T) [3] are genuinely designed for streaming, but open multilingual
 checkpoints are basically not available in usable quality.
 
-Attention encoder-decoder models, which is what Whisper is, work differently.
+Attention encoder-decoder models, which is what Whisper is [1], work differently.
 The encoder turns the spectrogram into hidden representations, and the decoder
 generates text one token at a time while attending to the encoder output.
 Because the decoder reads its own previous output, it acts like a built-in
@@ -126,7 +146,7 @@ with one shared vocabulary. A single model transcribes Indonesian, English,
 and mixed sentences without any routing logic at all.
 
 The model I use is `large-v3-turbo` running through faster-whisper.
-faster-whisper uses the exact same weights, just executed with CTranslate2
+faster-whisper uses the exact same weights, just executed with CTranslate2 [4]
 instead of PyTorch, which makes it 4 to 8 times faster and halves the memory.
 The model itself does not change. The size was picked by measurement, not by
 guessing. Section 5.2 shows the benchmark. Turbo had the best Indonesian WER
@@ -164,8 +184,8 @@ separate model entirely.
 ### 2.6 Speaker diarization fundamentals
 
 Diarization answers the question of who spoke when. The standard modern
-approach is speaker embeddings, and that is what this system uses. ECAPA-TDNN
-is a neural network trained on VoxCeleb for speaker verification. It takes
+approach is speaker embeddings, and that is what this system uses. ECAPA-TDNN [5]
+is a neural network trained on VoxCeleb [6] for speaker verification. It takes
 speech of any length and outputs a fixed 192-dimensional vector. The important
 property is that two utterances from the same person end up close together in
 this space even if the content is completely different, while different people
@@ -331,8 +351,8 @@ mid-session, and the transcript exports to TXT with timestamps and names.
 
 The ASR is faster-whisper large-v3-turbo in fp16. Together with the speaker
 embedder it uses about 2.1 GB of the 8 GB VRAM, so there is plenty of headroom
-left for the browser and meeting apps. Voice activity detection is Silero VAD
-running on CPU. Speaker embeddings come from SpeechBrain's ECAPA-TDNN
+left for the browser and meeting apps. Voice activity detection is Silero VAD [8]
+running on CPU. Speaker embeddings come from SpeechBrain's [7] ECAPA-TDNN
 checkpoint trained on VoxCeleb. The server is FastAPI with a WebSocket pushing
 events to a plain JavaScript frontend with no build tooling.
 
@@ -377,7 +397,7 @@ as much as the decoding penalty.
 
 ### 5.1 Datasets and samples
 
-Three kinds of audio were used. FLEURS (Google, CC-BY) Indonesian and English
+Three kinds of audio were used. FLEURS [9] (Google, CC-BY) Indonesian and English
 test clips are studio-quality read speech and form the baseline. Twelve
 code-switching sentences mixing Indonesian and English technical vocabulary
 were synthesized with a local TTS voice for the priming experiment. This is a
@@ -643,6 +663,42 @@ system learns a voice once and recognizes it in future sessions, would make
 the attribution much more useful for recurring meetings. Retroactive speaker
 correction, fixing the label of an earlier segment once a pending voice gets
 confirmed, is already designed but not yet implemented.
+
+---
+
+## References
+
+[1] A. Radford, J. W. Kim, T. Xu, G. Brockman, C. McLeavey, and
+I. Sutskever, "Robust speech recognition via large-scale weak supervision,"
+in *Proc. Int. Conf. Machine Learning (ICML)*, 2023.
+
+[2] A. Baevski, Y. Zhou, A. Mohamed, and M. Auli, "wav2vec 2.0: A framework
+for self-supervised learning of speech representations," in *Advances in
+Neural Information Processing Systems (NeurIPS)*, 2020.
+
+[3] A. Graves, "Sequence transduction with recurrent neural networks," in
+*Proc. Int. Conf. Machine Learning (ICML) Representation Learning Workshop*,
+2012.
+
+[4] G. Klein et al., "CTranslate2: A fast inference engine for Transformer
+models," OpenNMT, 2023. [Online]. Available: https://github.com/OpenNMT/CTranslate2
+
+[5] B. Desplanques, J. Thienpondt, and K. Demuynck, "ECAPA-TDNN: Emphasized
+channel attention, propagation and aggregation in TDNN based speaker
+verification," in *Proc. Interspeech*, 2020, pp. 3830-3834.
+
+[6] A. Nagrani, J. S. Chung, and A. Zisserman, "VoxCeleb: A large-scale
+speaker identification dataset," in *Proc. Interspeech*, 2017.
+
+[7] M. Ravanelli et al., "SpeechBrain: A general-purpose speech toolkit,"
+2021. [Online]. Available: https://github.com/speechbrain/speechbrain
+
+[8] Silero Team, "Silero VAD: pre-trained enterprise-grade voice activity
+detector," 2021. [Online]. Available: https://github.com/snakers4/silero-vad
+
+[9] A. Conneau et al., "FLEURS: Few-shot learning evaluation of universal
+representations of speech," in *Proc. IEEE Spoken Language Technology
+Workshop (SLT)*, 2022.
 
 ---
 
