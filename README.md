@@ -76,33 +76,64 @@ Console-only mode (no browser):
 ## Architecture
 
 ```
-microphone (sounddevice)        WASAPI loopback (PyAudioWPatch)
-        │                                │
-        └─────── resample 16 kHz mono ───┘      <- independent native stacks:
-                        │                        two PyAudio instances in
-            RMS level metering ──► WebSocket     concurrent threads crash
-                        │                        (verified, see below)
-                        ▼
-        Silero VAD (speech segmentation state machine)
-                        │ utterance start/end events
-                        ▼
-        StreamingTranscriber (per channel)
-          • window grows from utterance start, re-transcribed
-            every ~1.5 s of new speech  -> interim hypotheses
-          • character-level local agreement    -> stable prefix
-          • final pass at utterance end        -> authoritative text
-          • force-commit at 12 s for endless utterances
-          • bilingual initial_prompt priming   -> code-switch mitigation
-                        ▼ jobs
-        InferenceWorker (single GPU thread, max 1 job in flight per channel)
-          • faster-whisper large-v3-turbo (CTranslate2) fp16
-          • ECAPA-TDNN speaker embedding on final pass
-                        ▼
-        OnlineSpeakerClusterer (cosine similarity, momentum centroids)
-                        ▼
-        FastAPI WebSocket ──► browser UI
+                          LIVE AUDIO SOURCES
+ ┌──────────────────────────┐   ┌────────────────────────────────┐
+ │ microphone (sounddevice) │   │ WASAPI loopback (PyAudioWPatch)│
+ │  -> always labeled "You" │   │  -> other meeting participants │
+ └────────────┬─────────────┘   └───────────────┬────────────────┘
+              │ independent native stacks: two PyAudio() instances
+              │ in concurrent threads hard-crash (verified). loopback
+              │ delivers ZERO frames when the system is silent, so the
+              │ capture thread fabricates silence blocks - otherwise
+              │ utterances never close when speech stops
+              ▼
+      resample 16 kHz mono, 100 ms blocks
+              │
+              ├──► RMS level metering ──► WebSocket ──► waveform bars in UI
+              │     (user's evidence that capture is alive)
+              ▼
+      adaptive noise-floor gate (20th percentile of last ~20 s x3)
+         near-silent noise otherwise triggers hallucinated "speech"
+              ▼
+      Silero VAD state machine (per channel)
+         voice activity -> utterance start/end events
+         segments at natural pauses, never mid-word
+              ▼
+      StreamingTranscriber (per channel, custom streaming - no library)
+         • window grows from utterance start; re-transcribed every
+           ~1.2 s of new speech, GREEDY beam-1 -> fast partials
+         • final pass at utterance end, beam-3 -> authoritative text
+         • force-commit at 12 s for endless utterances
+         • bilingual initial_prompt priming (code-switch mitigation,
+           measured WER 15.3% -> 10.6%)
+         • repetition_penalty 1.1 + loop-collapse safety net
+           (breaks the endless-repetition failure mode)
+              ▼ jobs (max 1 in flight per channel)
+      InferenceWorker - single GPU thread
+      (serializes CUDA access; latency stays predictable)
+         ┌──────────────────────────────────────────────┐
+         │ faster-whisper large-v3-turbo fp16           │
+         │   same Whisper weights, CTranslate2 runtime  │
+         │   + word timestamps (needed for splitting)   │
+         │ ECAPA-TDNN embedding per completed utterance │
+         │ speaker-change analysis on long utterances:  │
+         │   sliding 2 s windows -> cosine similarity   │
+         │   dips across low-overlap window pairs ->    │
+         │   two-stage verify with exact-slice          │
+         │   embeddings -> snap boundary to energy      │
+         │   valley (micro-pause)                       │
+         └──────────────────────────────────────────────┘
+              ▼
+      OnlineSpeakerClusterer (per-session voice centroids)
+         join if cosine >= 0.62 | instant new voice if long embedding
+         matches nobody (sim < 0.3) | otherwise pending-confirmation
+         (2 sightings) -> noise can never explode the speaker count
+         multi-speaker utterances are SPLIT at word timestamps into
+         one final per speaker turn
+              ▼
+      FastAPI + WebSocket ──► browser UI (vanilla JS)
+         partial/final events, speaker rename, TXT/SRT/JSON export
 ```
-
 ## Design decisions (short version)
 
 | Choice | Why | Why not the alternative |
