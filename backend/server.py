@@ -157,6 +157,11 @@ class TranscriptServer:
             self.pipeline.stop()
             return {"ok": True}
 
+        @app.post("/api/speakers/reset")
+        async def speakers_reset():
+            n = await asyncio.to_thread(self.pipeline.reset_speakers)
+            return {"ok": True, "next": n}
+
         @app.post("/api/rename")
         async def rename(label: str, name: str):
             self.pipeline.session.rename_speaker(label, name)

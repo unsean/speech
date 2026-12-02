@@ -484,6 +484,18 @@ function handleEvent(ev) {
       renderSpeakers();
       break;
 
+    case "speakers_reset":
+      // server forgot all voice centroids. The transcript text is history
+      // and stays - but the speaker legend starts over, and so does the
+      // label->name mapping (reset means the old assignments were wrong,
+      // which is the whole point of the button)
+      state.speakers = state.speakers.You !== undefined ? { You: "You" } : {};
+      state.speakerOrder = [];
+      updateSpeakerNames();
+      renderSpeakers();
+      toast("Speakers cleared - new voices enroll fresh", "success");
+      break;
+
 
   }
 }
@@ -496,6 +508,12 @@ window.addEventListener("DOMContentLoaded", () => {
   $("btn-start").onclick = () => {
     if (state.ui === "listening") stopCapture();
     else startCapture();
+  };
+
+  $("btn-reset-speakers").onclick = async () => {
+    const res = await fetch("/api/speakers/reset", { method: "POST" });
+    if (!res.ok) toast("Reset failed", "error");
+    // success feedback arrives via the speakers_reset broadcast
   };
 
   $("btn-clear").onclick = () => {

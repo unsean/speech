@@ -166,8 +166,30 @@ main {
   align-items: center;
   margin-bottom: 8px;
 }
-.source-toggle { display: flex; align-items: center; gap: 6px; font-size: 0.85rem; cursor: pointer; }
-.source-toggle input { accent-color: var(--accent); cursor: pointer; }
+.source-toggle { display: flex; align-items: center; gap: 8px; font-size: 0.85rem; cursor: pointer; user-select: none; }
+.source-toggle input { position: absolute; opacity: 0; width: 0; height: 0; }
+
+/* iOS-style toggle switch - clear on/off affordance, no checkbox confusion */
+.switch {
+  position: relative; flex: 0 0 auto;
+  width: 34px; height: 20px; border-radius: 10px;
+  background: var(--border, #3a3f4b);
+  transition: background 0.18s ease;
+}
+.switch::after {
+  content: ""; position: absolute; top: 2px; left: 2px;
+  width: 16px; height: 16px; border-radius: 50%;
+  background: #e6e9ef;
+  transition: transform 0.18s ease;
+}
+.source-toggle input:checked + .switch { background: var(--accent); }
+.source-toggle input:checked + .switch::after { transform: translateX(14px); }
+.source-toggle input:focus-visible + .switch { outline: 2px solid var(--accent); outline-offset: 2px; }
+.source-toggle input:disabled + .switch { opacity: 0.45; }
+
+.speakers-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.speakers-head h2 { margin: 0; }
+.btn-small { font-size: 0.72rem; padding: 3px 10px; }
 .source-state {
   font-size: 0.68rem;
   padding: 2px 8px;

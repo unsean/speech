@@ -71,6 +71,13 @@ class Pipeline:
             )
             self.worker.start()
 
+    def reset_speakers(self) -> int:
+        """Mid-session speaker reset: forget all voice centroids so noise-
+        polluted clustering starts over. Transcript history is untouched."""
+        n = self.clusterer.reset_mid_session()
+        self._broadcast({"type": "speakers_reset", "next": n})
+        return n
+
     def start(self, kinds: list[str], device_overrides: dict | None = None) -> dict:
         if not self.asr:
             raise RuntimeError("call load_models() first")

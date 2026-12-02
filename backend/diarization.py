@@ -133,6 +133,11 @@ class OnlineSpeakerClusterer:
         self.instant_sim = instant_new_sim
         self.speakers: dict[str, dict] = {}  # label -> {centroid, count}
         self._counter = 0
+        # assign() runs on the inference worker thread while reset() can be
+        # triggered from the API thread (mid-session speaker reset) - the
+        # lock keeps centroid iteration and clearing from interleaving
+        import threading
+        self._lock = threading.Lock()
         # unconfirmed embeddings waiting for a second independent sighting of
         # the same voice - the anti-explosion mechanism. One noisy embedding
         # (overlap, bad audio, blended turn) never spawns a speaker on its own.
@@ -163,6 +168,12 @@ class OnlineSpeakerClusterer:
 
         if embedding is None:
             return (fallback_label or "UNKNOWN"), 0.0
+        with self._lock:
+            return self._assign_locked(embedding, duration_seconds,
+                                       fallback_label)
+
+    def _assign_locked(self, embedding, duration_seconds, fallback_label):
+        import time as _time
         reliable = duration_seconds >= self.min_seconds
         confident = duration_seconds >= self.confirm_seconds
 
@@ -246,8 +257,20 @@ class OnlineSpeakerClusterer:
             return best_label, best_sim
         return (fallback_label or best_label or "UNKNOWN"), best_sim
 
-    def reset(self) -> None:
-        self.speakers.clear()
-        self._counter = 0
-        self.pending.clear()
-        self.decision_log.clear()
+    def reset(self, restart_numbering: bool = True) -> None:
+        """Clear all speaker knowledge. Numbering restarts only for a new
+        capture session; a mid-session reset keeps counting so new speakers
+        never reuse labels already printed in the live transcript (which
+        would silently attribute two different people to one label)."""
+        with self._lock:
+            self.speakers.clear()
+            if restart_numbering:
+                self._counter = 0
+            self.pending.clear()
+            self.decision_log.clear()
+
+    def reset_mid_session(self) -> int:
+        """Clear centroids but keep the label counter continuous. Returns the
+        next label number for user feedback."""
+        self.reset(restart_numbering=False)
+        return self._counter

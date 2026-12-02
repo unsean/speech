@@ -46,7 +46,11 @@
 
         <div class="source" id="source-mic">
           <div class="source-head">
-            <label class="source-toggle"><input type="checkbox" id="src-mic" checked> <b>Microphone</b> <span class="muted">— You</span></label>
+            <label class="source-toggle" for="src-mic">
+              <input type="checkbox" id="src-mic" checked>
+              <span class="switch" aria-hidden="true"></span>
+              <b>Microphone</b> <span class="muted">— You</span>
+            </label>
             <span class="source-state" id="mic-state">off</span>
           </div>
           <div class="wave" id="wave-mic"></div>
@@ -55,7 +59,11 @@
 
         <div class="source" id="source-loopback">
           <div class="source-head">
-            <label class="source-toggle"><input type="checkbox" id="src-loopback" checked> <b>Meeting audio</b> <span class="muted">— system</span></label>
+            <label class="source-toggle" for="src-loopback">
+              <input type="checkbox" id="src-loopback" checked>
+              <span class="switch" aria-hidden="true"></span>
+              <b>Meeting audio</b> <span class="muted">— system</span>
+            </label>
             <span class="source-state" id="loopback-state">off</span>
           </div>
           <div class="wave" id="wave-loopback"></div>
@@ -67,7 +75,10 @@
 
       <!-- speakers -->
       <section class="card">
-        <h2>Speakers</h2>
+        <div class="speakers-head">
+          <h2>Speakers</h2>
+          <button id="btn-reset-speakers" class="btn-ghost btn-small" title="Forget all learned voices - useful when noise created wrong speakers">Reset</button>
+        </div>
         <div id="speaker-list"><em class="muted">Speakers appear here as they talk</em></div>
       </section>
     </aside>
