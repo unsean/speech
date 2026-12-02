@@ -359,3 +359,12 @@ main {
   .layout { flex-direction: column; }
   aside { width: 100%; border-right: none; border-bottom: 1px solid var(--border); max-height: 45vh; }
 }
+
+/* listening indicator before first partial text */
+.listening-dots {
+  color: var(--muted);
+  font-style: italic;
+  font-size: 0.85rem !important;
+  animation: pulse 1.4s infinite;
+}
+.listening-dots::after { content: none !important; }

@@ -44,7 +44,8 @@ class InferenceWorker(threading.Thread):
                     self.on_result(job, None)
                     continue
                 result = self.asr.transcribe(job.audio, language=self.language,
-                                             initial_prompt=job.prompt)
+                                             initial_prompt=job.prompt,
+                                             beam_size=job.beam_size)
                 if job.extract_embedding and self.embedder is not None:
                     result.embedding = self.embedder.embed(job.audio)
                 else:

@@ -98,6 +98,7 @@ class ASRJob:
     segment_end_wallclock: float
     extract_embedding: bool = False
     cancelled: bool = False
+    beam_size: int | None = None   # None -> engine default
 
 
 @dataclass
@@ -231,11 +232,16 @@ class StreamingTranscriber:
             return
         now = self.ring.abs_pos
         new_samples = now - self.last_job_end_sample
-        interval = int(self.cfg.retranscribe_interval * SAMPLE_RATE)
         total = now - self.segment_start_sample
         if total < int(0.8 * SAMPLE_RATE):
             return
-        if new_samples < interval:
+        # the first pass of an utterance uses a shorter trigger so the user
+        # sees text within ~1s of speech onset; later passes use the
+        # steady-state cadence
+        first_pass = self.last_job_end_sample <= self.segment_start_sample
+        trigger_s = (self.cfg.first_pass_seconds if first_pass
+                     else self.cfg.retranscribe_interval)
+        if new_samples < int(trigger_s * SAMPLE_RATE):
             return
 
         window_start = max(self.segment_start_sample,
@@ -273,6 +279,7 @@ class StreamingTranscriber:
             self._inflight_progressive = None
         self.pending_jobs += 1
         if kind == "progressive":
+            job.beam_size = self.cfg.progressive_beam_size
             self.last_job_end_sample = end_sample
             self._inflight_progressive = job
         self.enqueue_job(job)

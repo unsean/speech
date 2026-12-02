@@ -252,6 +252,25 @@ function addFinal(ev) {
   maybeScroll();
 }
 
+// speech just started but no transcription exists yet - show immediate
+// feedback so the system feels responsive even before the first partial
+function showListening(ev) {
+  $("empty-state")?.classList.add("hidden");
+  const key = ev.channel + ":" + ev.segment_id;
+  if (state.activePartials[key]) return;
+  const seg = document.createElement("div");
+  seg.className = "seg partial";
+  const speaker = ev.channel === "mic" ? "You" : "meeting";
+  seg.innerHTML = `
+    <div class="meta">
+      <span class="speaker ${speakerClass(speaker)}" data-raw="${speaker}">${escapeHtml(speakerName(speaker))}</span>
+    </div>
+    <div class="text listening-dots"><span class="stable"></span>listening…</div>`;
+  $("transcript").appendChild(seg);
+  state.activePartials[key] = seg;
+  maybeScroll();
+}
+
 function upsertPartial(ev) {
   $("empty-state")?.classList.add("hidden");
   const key = ev.channel + ":" + ev.segment_id;
@@ -271,6 +290,7 @@ function upsertPartial(ev) {
     state.activePartials[key] = seg;
   }
   const textEl = seg.querySelector(".text");
+  textEl.classList.remove("listening-dots");
   const stable = ev.stable || "";
   const unstable = ev.text.slice(stable.length);
   textEl.innerHTML =
@@ -442,6 +462,16 @@ function handleEvent(ev) {
       break;
 
     case "utterance_start":
+      showListening(ev);
+      break;
+
+    case "dropped":
+      // utterance too short / empty: remove any listening bubble
+      const dropKey = ev.channel + ":" + ev.segment_id;
+      if (state.activePartials[dropKey]) {
+        state.activePartials[dropKey].remove();
+        delete state.activePartials[dropKey];
+      }
       break;
 
     case "final":
@@ -454,9 +484,7 @@ function handleEvent(ev) {
       renderSpeakers();
       break;
 
-    case "dropped":
-      toast("Some audio was dropped — system overloaded", "error");
-      break;
+
   }
 }
 

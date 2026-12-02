@@ -23,7 +23,11 @@ class ASRConfig:
     model_size: str = "large-v3-turbo"  # tiny/base/small/medium/large-v3-turbo
     device: str = "cuda"
     compute_type: str = "float16"      # float16 for GPU, int8 for CPU fallback
-    beam_size: int = 3                 # 1 = greedy (faster), 5 = default quality
+    beam_size: int = 3                 # final pass quality
+    # progressive passes are drafts that get rewritten on the next pass
+    # anyway, so they run greedy (beam 1, ~2-3x faster) - this is one of the
+    # main finalization/update latency levers
+    progressive_beam_size: int = 1
     language: str | None = None        # None = auto-detect per window (bilingual)
     # Decoder priming for code-switching: without a bilingual prompt, Whisper
     # conditioned on Indonesian respells English words phonetically
@@ -37,7 +41,10 @@ class ASRConfig:
     )
     # Sliding-window streaming parameters:
     window_max_seconds: float = 15.0   # hard cap per transcription window
-    retranscribe_interval: float = 1.5 # seconds of NEW speech before re-transcribing
+    retranscribe_interval: float = 1.2 # seconds of NEW speech before re-transcribing
+    # first partial appears much sooner than the steady-state cadence:
+    # perceived responsiveness is dominated by time-to-first-text
+    first_pass_seconds: float = 0.9
     force_commit_seconds: float = 12.0 # commit sub-segment if utterance runs long
     min_utterance_seconds: float = 0.4 # ignore shorter speech blips
     use_vad_filter_inside_whisper: bool = False  # we do our own VAD upstream
@@ -48,7 +55,10 @@ class VADConfig:
     """Silero voice activity detection."""
 
     threshold: float = 0.5             # speech probability gate
-    min_silence_ms: int = 600          # silence that ends an utterance
+    # silence that ends an utterance. 600ms felt sluggish (final text lands
+    # ~1.2s after speech stops); 450ms still tolerates natural mid-sentence
+    # pauses (typically 200-400ms) without over-segmenting
+    min_silence_ms: int = 450
     speech_pad_ms: int = 200           # padding kept around speech segments
 
 
