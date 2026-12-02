@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Meeting Transcription — Real-Time Bilingual ASR</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="brand-icon">◉</span>
+      <h1>Meeting Transcription</h1>
+      <span class="brand-sub">bilingual ID·EN · local ASR</span>
+    </div>
+    <div class="status-pills">
+      <div class="pill" id="pill-conn" title="WebSocket connection">
+        <span class="dot disconnected" id="conn-dot"></span><span id="conn-text">connecting</span>
+      </div>
+      <div class="pill" id="pill-model" title="ASR model status">
+        <span class="pill-icon">⬡</span><span id="model-text">loading models…</span>
+      </div>
+      <div class="pill hidden" id="pill-latency" title="Mean time from utterance end to final text">
+        <span class="pill-icon">⚡</span><span id="latency-text">—</span>
+      </div>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <!-- session control -->
+      <section class="card session-card">
+        <button id="btn-start" class="btn-start" disabled>
+          <span class="btn-icon">●</span><span id="btn-start-text">Loading models…</span>
+        </button>
+        <div class="session-stats">
+          <div class="stat"><span class="stat-val" id="stat-duration">0:00</span><span class="stat-label">duration</span></div>
+          <div class="stat"><span class="stat-val" id="stat-segments">0</span><span class="stat-label">segments</span></div>
+          <div class="stat"><span class="stat-val" id="stat-words">0</span><span class="stat-label">words</span></div>
+        </div>
+      </section>
+
+      <!-- audio sources with live level meters -->
+      <section class="card">
+        <h2>Audio Sources</h2>
+
+        <div class="source" id="source-mic">
+          <div class="source-head">
+            <label class="source-toggle"><input type="checkbox" id="src-mic" checked> <b>Microphone</b> <span class="muted">— You</span></label>
+            <span class="source-state" id="mic-state">off</span>
+          </div>
+          <div class="wave" id="wave-mic"></div>
+          <select class="device-select" id="mic-device"></select>
+        </div>
+
+        <div class="source" id="source-loopback">
+          <div class="source-head">
+            <label class="source-toggle"><input type="checkbox" id="src-loopback" checked> <b>Meeting audio</b> <span class="muted">— system</span></label>
+            <span class="source-state" id="loopback-state">off</span>
+          </div>
+          <div class="wave" id="wave-loopback"></div>
+          <select class="device-select" id="loopback-device"></select>
+        </div>
+
+        <p class="source-hint muted">Bars move = audio is being captured. If flat while speaking, check the selected device.</p>
+      </section>
+
+      <!-- speakers -->
+      <section class="card">
+        <h2>Speakers</h2>
+        <div id="speaker-list"><em class="muted">Speakers appear here as they talk</em></div>
+      </section>
+    </aside>
+
+    <main>
+      <div class="transcript-toolbar">
+        <span class="muted" id="transcript-info">transcript</span>
+        <div class="toolbar-actions">
+          <button id="btn-scroll" class="btn-ghost hidden">↓ jump to latest</button>
+          <button id="btn-export" class="btn-ghost">⬇ Export TXT</button>
+          <button id="btn-clear" class="btn-ghost">Clear</button>
+        </div>
+      </div>
+      <div id="transcript" class="transcript">
+        <div class="empty-state" id="empty-state">
+          <div class="empty-icon">◉</div>
+          <p class="empty-title">Ready to transcribe</p>
+          <p class="empty-sub" id="empty-sub">Press <b>Start listening</b>, then play meeting audio or speak.<br>
+          Partial text appears <i>while</i> speech is ongoing; it locks in when the utterance ends.</p>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div id="toast-wrap"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,105 @@
+"""Session state: transcript store + speaker registry.
+
+Thread-safe; mutated from the inference worker thread and read from the
+asyncio web layer.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+
+class Session:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.segments: list[dict] = []          # final segments, chronological
+        self.partials: dict[int, dict] = {}     # segment_id -> live partial
+        self.speaker_names: dict[str, str] = {}  # SPEAKER_00 -> "Lecturer"
+        self.last_speaker_by_channel: dict[str, str] = {}
+        self.started_at: float | None = None
+        self.metrics: dict = {
+            "inference_ms": [], "finalization_latency_ms": [], "rtf": [],
+        }
+
+    def start(self) -> None:
+        with self.lock:
+            self.segments.clear()
+            self.partials.clear()
+            self.last_speaker_by_channel.clear()
+            self.metrics = {k: [] for k in self.metrics}
+            self.started_at = time.time()
+
+    # ------------------------------------------------------------ speakers
+
+    def display_name(self, label: str) -> str:
+        return self.speaker_names.get(label, label)
+
+    def rename_speaker(self, label: str, name: str) -> None:
+        with self.lock:
+            if name.strip():
+                self.speaker_names[label] = name.strip()
+            else:
+                self.speaker_names.pop(label, None)
+
+    def remember_speaker(self, channel: str, label: str) -> None:
+        with self.lock:
+            self.last_speaker_by_channel[channel] = label
+
+    def last_speaker(self, channel: str) -> str | None:
+        with self.lock:
+            return self.last_speaker_by_channel.get(channel)
+
+    # ------------------------------------------------------------ transcript
+
+    def update_partial(self, segment_id: int, data: dict) -> None:
+        with self.lock:
+            self.partials[segment_id] = data
+
+    def drop_partial(self, segment_id: int) -> None:
+        with self.lock:
+            self.partials.pop(segment_id, None)
+
+    def add_final(self, segment_id: int, record: dict) -> None:
+        with self.lock:
+            self.partials.pop(segment_id, None)
+            self.segments.append(record)
+            for key in ("inference_ms", "finalization_latency_ms"):
+                if key in record and isinstance(record[key], (int, float)):
+                    self.metrics[key].append(record[key])
+            if "rtf" in record and isinstance(record["rtf"], (int, float)):
+                self.metrics["rtf"].append(record["rtf"])
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "segments": list(self.segments),
+                "partials": dict(self.partials),
+                "speaker_names": dict(self.speaker_names),
+                "started_at": self.started_at,
+            }
+
+    def latency_summary(self) -> dict:
+        with self.lock:
+            out = {}
+            for key, vals in self.metrics.items():
+                if vals:
+                    out[key] = {
+                        "mean": round(sum(vals) / len(vals), 1),
+                        "max": round(max(vals), 1),
+                        "count": len(vals),
+                    }
+            return out
+
+    # -------------------------------------------------------------- export
+
+    def export_txt(self) -> str:
+        with self.lock:
+            lines = []
+            for seg in self.segments:
+                ts = time.strftime("%H:%M:%S", time.localtime(seg["wallclock_start"]))
+                # resolve the CURRENT display name so renames apply retroactively
+                name = self.speaker_names.get(seg["speaker_label"],
+                                              seg["speaker_display"])
+                lines.append(f"[{ts}] {name}: {seg['text']}")
+            return "\n".join(lines) + ("\n" if lines else "")

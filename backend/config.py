@@ -1,0 +1,85 @@
+"""Central configuration for the meeting transcription system.
+
+Every tunable lives here so experiments (M6) can sweep parameters and the
+report can reference exact values.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+# Audio is always processed at Whisper's native rate.
+SAMPLE_RATE = 16000
+
+
+@dataclass
+class ASRConfig:
+    """Speech-to-text settings."""
+
+    # Benchmark evidence (experiments/results/benchmark_*.json, FLEURS id/en):
+    # tiny/base are unacceptable for Indonesian (44%/37% WER); small 17.4%;
+    # medium 10.9%; large-v3-turbo 10.2% at equal-or-better RTF than medium.
+    # The RTX 4070 has large latency headroom, so accuracy decides.
+    model_size: str = "large-v3-turbo"  # tiny/base/small/medium/large-v3-turbo
+    device: str = "cuda"
+    compute_type: str = "float16"      # float16 for GPU, int8 for CPU fallback
+    beam_size: int = 3                 # 1 = greedy (faster), 5 = default quality
+    language: str | None = None        # None = auto-detect per window (bilingual)
+    # Decoder priming for code-switching: without a bilingual prompt, Whisper
+    # conditioned on Indonesian respells English words phonetically
+    # ("basically" -> "basikali", WER 50% worst case). A mixed-language
+    # initial prompt keeps the decoder orthographically bilingual;
+    # measured mean WER on code-switched speech: 14.4% -> 9.0%.
+    base_prompt: str = (
+        "Bahasa Indonesia dan English dicampur dalam satu kalimat. "
+        "Technical terms like database, machine learning, normalization "
+        "tetap dalam English."
+    )
+    # Sliding-window streaming parameters:
+    window_max_seconds: float = 15.0   # hard cap per transcription window
+    retranscribe_interval: float = 1.5 # seconds of NEW speech before re-transcribing
+    force_commit_seconds: float = 12.0 # commit sub-segment if utterance runs long
+    min_utterance_seconds: float = 0.4 # ignore shorter speech blips
+    use_vad_filter_inside_whisper: bool = False  # we do our own VAD upstream
+
+
+@dataclass
+class VADConfig:
+    """Silero voice activity detection."""
+
+    threshold: float = 0.5             # speech probability gate
+    min_silence_ms: int = 600          # silence that ends an utterance
+    speech_pad_ms: int = 200           # padding kept around speech segments
+
+
+@dataclass
+class DiarizationConfig:
+    """Speaker embedding clustering."""
+
+    enabled: bool = True
+    similarity_threshold: float = 0.62  # cosine sim to join an existing speaker
+    min_embedding_seconds: float = 0.8  # embeddings unreliable below this
+    centroid_momentum: float = 0.7      # running mean update weight
+
+
+@dataclass
+class CaptureConfig:
+    """Audio input."""
+
+    mic_enabled: bool = True
+    loopback_enabled: bool = True
+    block_ms: int = 100                # capture block size
+    mic_label: str = "You"             # mic channel is always the local user
+
+
+@dataclass
+class Config:
+    asr: ASRConfig = field(default_factory=ASRConfig)
+    vad: VADConfig = field(default_factory=VADConfig)
+    diarization: DiarizationConfig = field(default_factory=DiarizationConfig)
+    capture: CaptureConfig = field(default_factory=CaptureConfig)
+    host: str = "127.0.0.1"
+    port: int = 8765
+
+
+DEFAULT_CONFIG = Config()

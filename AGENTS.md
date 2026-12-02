@@ -1,0 +1,44 @@
+# Agent notes
+
+## Environment
+- Windows, use the venv interpreter directly: `.venv/Scripts/python.exe`
+  (never rely on `activate`; Git Bash paths differ from cmd).
+- Python 3.11 chosen over system 3.13 for wheel compatibility
+  (pyaudiowpatch / ctranslate2 / torch).
+- torch+torchaudio come from `--index-url https://download.pytorch.org/whl/cu126`,
+  the rest from PyPI (`requirements.txt`).
+- faster-whisper needs cuDNN/cuBLAS pip DLLs registered — always import
+  `backend.cuda_setup` before `faster_whisper` (asr_engine does this).
+
+## Verification commands
+- `python scripts/test_devices.py` — audio device sanity
+- `python experiments/streaming_sim.py --wav experiments/datasets/en/000.wav`
+  — end-to-end streaming logic test, exits nonzero on failure
+- `python experiments/benchmark_models.py` — WER/RTF evidence
+- Server: `python scripts/run_server.py` then http://127.0.0.1:8765
+
+## Hard-won platform facts
+- NEVER run two `pyaudio.PyAudio()` instances in concurrent threads on this
+  box: PyAudioWPatch's patched PortAudio is not thread-safe across instances
+  and the process hard-crashes (no traceback) within seconds when mic +
+  loopback capture run together. Mic capture uses sounddevice
+  (`MicCaptureSource`), loopback uses PyAudioWPatch (`CaptureSource`) —
+  independent native stacks. Device index spaces differ between the two
+  backends; `/api/devices` tags entries with an `api` field.
+- `nohup ... &` in Git Bash on Windows does NOT detach a process from the
+  shell job tree — the server silently dies when the shell is reaped. Start
+  the server detached via PowerShell:
+  `Start-Process -FilePath ".venv/Scripts/python.exe" -ArgumentList "scripts/run_server.py" -WindowStyle Hidden -RedirectStandardOutput server.log -RedirectStandardError server.err.log`
+un_server.py' -WindowStyle Hidden -RedirectStandardOutput server.log -RedirectStandardError server.err.log`
+- WASAPI loopback delivers zero frames while the system is silent — never
+  block in `stream.read()`, poll `get_read_available()` instead.
+
+## Conventions
+- All audio internally: mono float32 16 kHz numpy arrays.
+- Absolute sample positions are used across VAD/transcriber boundaries —
+  never relative chunk indexes.
+- GPU inference only in InferenceWorker thread (serialization invariant).
+- Session/config dataclasses in `backend/config.py`; sweep parameters there
+  for experiments, not inline constants.
+- Terminal encoding on this Windows box is cp1252 — write Unicode output
+  to files, don't print it, in scripts that emit non-ASCII text.

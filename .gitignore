@@ -1,0 +1,18 @@
+# environment
+.venv/
+__pycache__/
+*.pyc
+
+# data & results (large / regenerable)
+experiments/datasets/
+experiments/results/
+*.wav
+
+# runtime artifacts
+server.log
+server.err.log
+playdemo.log
+*.log
+
+# model caches (downloaded automatically on first run)
+models/
