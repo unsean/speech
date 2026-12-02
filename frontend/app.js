@@ -257,7 +257,7 @@ function addFinal(ev) {
       ${langBadge(ev.language)}
     </div>
     <div class="text">${escapeHtml(ev.text)}</div>`;
-  $("transcript").appendChild(seg);
+  insertChronological(seg, ev.wallclock_start);
   state.segCount++;
   state.wordCount += ev.text.split(/\s+/).filter(Boolean).length;
   $("stat-segments").textContent = state.segCount;
@@ -286,7 +286,7 @@ function showListening(ev) {
       <span class="speaker ${speakerClass(speaker)}" data-raw="${speaker}">${escapeHtml(speakerName(speaker))}</span>
     </div>
     <div class="text listening-dots"><span class="stable"></span>listening…</div>`;
-  $("transcript").appendChild(seg);
+  insertChronological(seg, ev.wallclock_start);
   state.activePartials[key] = seg;
   maybeScroll();
 }
@@ -306,7 +306,7 @@ function upsertPartial(ev) {
         ${langBadge(ev.language)}
       </div>
       <div class="text"></div>`;
-    $("transcript").appendChild(seg);
+    insertChronological(seg, ev.wallclock_start);
     state.activePartials[key] = seg;
   }
   const textEl = seg.querySelector(".text");
@@ -316,6 +316,22 @@ function upsertPartial(ev) {
   textEl.innerHTML =
     `<span class="stable">${escapeHtml(stable)}</span>${escapeHtml(unstable)}`;
   maybeScroll();
+}
+
+// transcript is ordered by speech time, not event arrival time: finals
+// arrive late (inference + speaker analysis) while the next utterance's
+// live partial is already on screen. without this, late finals landed
+// below the live partial and the transcript read out of order.
+function insertChronological(seg, ts) {
+  seg.dataset.ts = ts || Date.now() / 1000;
+  const t = $("transcript");
+  for (const child of t.children) {
+    if (parseFloat(child.dataset.ts || "0") > seg.dataset.ts) {
+      t.insertBefore(seg, child);
+      return;
+    }
+  }
+  t.appendChild(seg);
 }
 
 function escapeHtml(s) {

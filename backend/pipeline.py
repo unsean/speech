@@ -45,6 +45,10 @@ class Pipeline:
         # per-channel processing state, created in start()
         self.channels: dict[str, dict] = {}
         self.running = False
+        # last emitted short-final text per channel, for phantom-repeat
+        # suppression: stationary noise makes Whisper emit the identical
+        # short artifact phrase over and over; people do not
+        self._last_short_final: dict[str, tuple[float, str]] = {}
 
     # ------------------------------------------------------------ lifecycle
 
@@ -191,16 +195,17 @@ class Pipeline:
                     data.setdefault("speaker_hint", hint)
 
         elif evt.type == "final":
-            reason = self._hallucination_reason(data)
+            reason = self._hallucination_reason(data, evt.channel)
             if reason:
                 # noise-triggered phantom transcription: never reach the
                 # transcript, and retract whatever partial bubble is showing
                 print(f"[pipeline] dropped final ({reason}): "
-                      f"{(data.get('text') or '')[:60]!r}")
+                      f"{(data.get('text') or '')[:60]!r}", flush=True)
                 self.session.drop_partial(evt.segment_id)
                 self._broadcast({"type": "dropped", "channel": evt.channel,
                                  "segment_id": evt.segment_id})
                 return
+            self._note_final_text(evt.channel, data.get("text") or "")
 
             subsegments = data.pop("subsegments", None)
             words = data.pop("words", None)
@@ -246,15 +251,18 @@ class Pipeline:
 
     # ----------------------------------------------------- final splitting
 
-    @staticmethod
-    def _hallucination_reason(data: dict) -> str | None:
-        """Noise-gated final filter using Whisper's own confidence signals.
+    def _hallucination_reason(self, data: dict, channel: str) -> str | None:
+        """Noise-phantom final filter using Whisper's own confidence signals
+        plus repetition behavior.
 
-        Measured on this machine (experiments/results/hallucination_calib.json):
-        real Indonesian/English speech decodes with language_probability 1.00
-        while white noise and room tone never exceed 0.29 and flip the
-        detected language randomly (pt/es/ja). Noise hallucinations are
-        exactly the phantom phrases users see ("Thank you", "Terima kasih").
+        Measured on this machine (experiments/results/hallucination_calib.json,
+        noise_realism_calib.jsonl):
+          real id/en speech, even at 5 percent volume: lp ~1.00, alp >= -0.3
+          white/pink noise and room tone:              lp <= 0.31
+          music/harmonic noise phantom ("Thank you"):  lp 0.62-0.69, alp ~-0.62
+          short real speech (1.2 s):                   lp ~0.80, alp ~-0.69
+        Music phantoms and short real speech overlap on either signal alone,
+        so the gate is the combination: moderate lp AND poor confidence.
         """
         text = (data.get("text") or "").strip()
         if not text:
@@ -268,7 +276,22 @@ class Pipeline:
             return f"unexpected language '{lang}' (deployment is id/en)"
         if alp < -1.2:
             return f"avg_logprob {alp:.2f} < -1.2"
+        if lp < 0.75 and alp < -0.55:
+            return f"phantom zone: lp {lp:.2f} + alp {alp:.2f}"
+
+        # identical short standalone utterances repeated back-to-back on one
+        # channel are a stationary-noise signature, not conversation
+        norm = " ".join(text.lower().strip(".!?, ").split())
+        if len(norm.split()) <= 5:
+            last = self._last_short_final.get(channel)
+            if last and last[1] == norm and time.time() - last[0] < 30:
+                return f"identical short final repeated within 30s: {norm!r}"
         return None
+
+    def _note_final_text(self, channel: str, text: str) -> None:
+        norm = " ".join((text or "").lower().strip(".!?, ").split())
+        if norm and len(norm.split()) <= 5:
+            self._last_short_final[channel] = (time.time(), norm)
 
     def _assign_speaker(self, channel: str, embedding,
                         duration_seconds: float) -> tuple[str, float]:
