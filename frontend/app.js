@@ -128,10 +128,30 @@ function setUi(next) {
   $("src-loopback").disabled = next !== "idle" && next !== "loading";
 }
 
+// capture state per channel: live | error | null (not capturing)
+const capState = { mic: null, loopback: null };
+
 function setSourceState(channel, s) {
-  const el = $(channel + "-state");
-  el.className = "source-state" + (s === "live" ? " live" : s === "error" ? " error" : "");
-  el.textContent = s;
+  capState[channel] = s === "off" ? null : s;
+  updateSourceVisuals();
+}
+
+function updateSourceVisuals() {
+  for (const kind of ["mic", "loopback"]) {
+    const on = $("src-" + kind).checked;
+    const el = $(kind + "-state");
+    const card = $("source-" + kind);
+    let text, cls = "source-state";
+    if (capState[kind] === "live")       { text = "live";  cls += " live"; }
+    else if (capState[kind] === "error") { text = "error"; cls += " error"; }
+    else if (!on)                        { text = "off"; }
+    else                                 { text = "ready"; cls += " ready"; }
+    el.className = cls;
+    el.textContent = text;
+    // dim the whole card when the source is disabled - the feedback for
+    // flipping the toggle must be visible even before Start is pressed
+    card.classList.toggle("disabled", !on);
+  }
 }
 
 // ---------------------------------------------------------------- stats
@@ -509,6 +529,10 @@ window.addEventListener("DOMContentLoaded", () => {
     if (state.ui === "listening") stopCapture();
     else startCapture();
   };
+
+  $("src-mic").addEventListener("change", updateSourceVisuals);
+  $("src-loopback").addEventListener("change", updateSourceVisuals);
+  updateSourceVisuals();
 
   $("btn-reset-speakers").onclick = async () => {
     const res = await fetch("/api/speakers/reset", { method: "POST" });

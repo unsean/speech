@@ -187,6 +187,10 @@ main {
 .source-toggle input:focus-visible + .switch { outline: 2px solid var(--accent); outline-offset: 2px; }
 .source-toggle input:disabled + .switch { opacity: 0.45; }
 
+.source.disabled .wave, .source.disabled .device-select, .source.disabled .source-toggle b,
+.source.disabled .source-toggle .muted { opacity: 0.35; transition: opacity 0.15s ease; }
+.source-state.ready { color: var(--muted); }
+
 .speakers-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
 .speakers-head h2 { margin: 0; }
 .btn-small { font-size: 0.72rem; padding: 3px 10px; }
@@ -198,6 +202,7 @@ main {
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.05em;
+  font-weight: 600;
 }
 .source-state.live { background: rgba(63, 185, 111, 0.15); color: var(--green); }
 .source-state.error { background: rgba(229, 83, 75, 0.15); color: var(--red); }
