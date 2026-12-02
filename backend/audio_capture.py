@@ -272,28 +272,17 @@ def find_mic_device_sd() -> dict | None:
     """Default input device in sounddevice numbering."""
     import sounddevice as sd
 
+    # index None = let sounddevice open the system default input. This is
+    # deliberate: the native WASAPI entry for the Realtek array errors out
+    # on this driver (WDM-KS ioctl failure), while the default host-API
+    # path is proven stable. Rate/channels are still probed from the
+    # default device so the resampler is configured correctly.
     try:
         idx = sd.default.device[0]
         if idx is None or idx < 0:
             raise ValueError("no default")
         d = sd.query_devices(idx)
-        # the system default usually resolves to an MME/DirectSound alias,
-        # which is an emulation layer over WASAPI with extra latency - swap
-        # it for the same physical device's native WASAPI entry when present
-        try:
-            wasapi = next(i for i, h in enumerate(sd.query_hostapis())
-                          if "WASAPI" in h["name"])
-            for i, alt in enumerate(sd.query_devices()):
-                if (alt.get("hostapi") == wasapi
-                        and alt.get("max_input_channels", 0) > 0
-                        and (alt["name"] == d["name"]
-                             or alt["name"].startswith(d["name"][:20])
-                             or d["name"].startswith(alt["name"][:20]))):
-                    idx, d = i, alt
-                    break
-        except StopIteration:
-            pass
-        return {"index": idx, "name": d["name"],
+        return {"index": None, "name": d["name"],
                 "rate": int(d["default_samplerate"]),
                 "channels": int(d["max_input_channels"])}
     except Exception:
