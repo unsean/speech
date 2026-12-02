@@ -96,6 +96,16 @@ while i < len(lines):
             i += 1
         blocks.append(('table', (header, rows)))
         continue
+    if line.strip().startswith('<!-- figure:'):
+        inner = line.strip()[len('<!-- figure:'):].strip()
+        inner = re.sub(r'-+>\s*$', '', inner).strip()
+        if '|' in inner:
+            fpath, cap = [x.strip() for x in inner.split('|', 1)]
+        else:
+            fpath, cap = inner, ''
+        blocks.append(('figure', (fpath, cap)))
+        i += 1
+        continue
     if line.strip().startswith('>'):
         blocks.append(('quote', line.strip()[1:].strip()))
         i += 1
@@ -177,9 +187,10 @@ for kind, payload in blocks:
         r.font.color.rgb = BLACK
         pa = doc.add_paragraph()
         pa.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        ra = pa.add_run('[Student Name], [NIM], [Class]\n'
+        ra = pa.add_run('Winko, [Author 2], [Author 3], [Author 4], [Author 5]\n'
                         'School of Computer Science, Bina Nusantara University\n'
-                        'Jakarta, Indonesia\n[email]@binus.ac.id')
+                        'Jakarta, Indonesia\n'
+                        '[NIM1], [NIM2], [NIM3], [NIM4], [NIM5]')
         ra.font.size = Pt(10)
         ra.font.color.rgb = BLACK
         pa.paragraph_format.space_after = Pt(12)
@@ -232,6 +243,19 @@ for kind, payload in blocks:
         r.font.name = 'Consolas'
         r.font.size = Pt(5.5)
         r.font.color.rgb = BLACK
+        continue
+
+    if kind == 'figure':
+        fpath, caption = payload
+        p = doc.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.paragraph_format.space_before = Pt(6)
+        run = p.add_run()
+        run.add_picture('docs/figures/' + fpath, width=Inches(3.1))
+        cap = doc.add_paragraph()
+        cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        cap.paragraph_format.space_after = Pt(6)
+        add_rich(cap, caption, size=Pt(8))
         continue
 
     if kind == 'table':
@@ -304,6 +328,14 @@ for kind, payload in blocks:
         else:
             body_par(payload)
         continue
+
+cp = doc.core_properties
+cp.author = 'Winko'
+cp.last_modified_by = 'Winko'
+cp.title = ('Real-Time Bilingual Meeting Transcription with Speaker '
+            'Diarization Using Fully Local Inference')
+cp.subject = 'COMP6822001 Speech Recognition Final Project'
+cp.comments = ''
 
 doc.save('docs/TECHNICAL_REPORT.docx')
 print('IEEE docx written')

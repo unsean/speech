@@ -200,44 +200,7 @@ clustering pass.
 
 ### 3.1 Architecture
 
-```
-                          LIVE AUDIO SOURCES
- ┌──────────────────────────┐   ┌────────────────────────────────┐
- │ microphone (sounddevice) │   │ WASAPI loopback (PyAudioWPatch)│
- │  -> always labeled "You" │   │  -> other meeting participants │
- └────────────┬─────────────┘   └───────────────┬────────────────┘
-              │ two independent native stacks (see 4.3); the loopback
-              │ fabricates silence blocks when the system is silent,
-              │ otherwise utterances would never close
-              ▼
-      resample to 16 kHz mono, 100 ms blocks
-              ├──► RMS level metering ──► WebSocket ──► UI waveform bars
-              ▼
-      adaptive noise-floor gate (per-channel 20th percentile x3)
-              ▼
-      Silero VAD state machine (per channel)
-              ▼
-      StreamingTranscriber (per channel, custom streaming)
-        partial: greedy beam-1 decode every ~1.2 s of new speech
-        final:   beam-3 decode at utterance end (authoritative)
-        force-commit at 12 s for pause-free utterances
-        bilingual decoder priming + anti-repetition decoding
-              ▼ jobs (at most one in flight per channel)
-      InferenceWorker, single GPU thread
-        faster-whisper large-v3-turbo fp16 + word timestamps
-        ECAPA-TDNN embedding per completed unit
-        speaker-change analysis of long utterances:
-          sliding 2 s windows -> cosine-dip detection across
-          low-overlap window pairs -> exact-slice verification ->
-          boundary snapped to energy valley
-              ▼
-      OnlineSpeakerClusterer (per-session voice centroids)
-        join / instant-create / pending-confirmation / fallback + cap
-        multi-speaker utterances split at word-timestamp boundaries
-              ▼
-      FastAPI + WebSocket ──► browser UI (vanilla JS)
-        partial/final events, rename, speaker reset, TXT export
-```
+<!-- figure: fig1_architecture.png | Fig. 1. System architecture of the transcription pipeline. -->
 
 ### 3.2 Audio streaming
 
@@ -427,6 +390,8 @@ never the issue. Turbo wins Indonesian outright and that decided the choice.
 Medium is slightly better on English but worse on Indonesian and slower, so
 there was no reason to pick it.
 
+<!-- figure: fig2_benchmark.png | Fig. 2. WER per model size on FLEURS Indonesian and English. Indonesian is the harder language at every size. -->
+
 ### 5.3 Experimental conditions
 
 The baseline is clean FLEURS Indonesian speech in the production configuration
@@ -439,6 +404,8 @@ with turbo, beam-3 and bilingual priming. 10 clips per condition.
 | E2 noise SNR 10 dB | 12.0% | moderate noise, graceful degradation |
 | E3 noise SNR 0 dB | 30.6% | loud noise, severe degradation |
 | E4 two overlapping speakers | 85.3% | critical limitation, see Section 7 |
+
+<!-- figure: fig3_conditions.png | Fig. 3. WER under noise and overlapping-speech conditions. Overlap is the dominant failure mode. -->
 
 Noise degrades the system gracefully until the SNR collapses. Overlapping
 speech is by far the worst condition and this is discussed honestly in the

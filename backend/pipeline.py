@@ -191,6 +191,17 @@ class Pipeline:
                     data.setdefault("speaker_hint", hint)
 
         elif evt.type == "final":
+            reason = self._hallucination_reason(data)
+            if reason:
+                # noise-triggered phantom transcription: never reach the
+                # transcript, and retract whatever partial bubble is showing
+                print(f"[pipeline] dropped final ({reason}): "
+                      f"{(data.get('text') or '')[:60]!r}")
+                self.session.drop_partial(evt.segment_id)
+                self._broadcast({"type": "dropped", "channel": evt.channel,
+                                 "segment_id": evt.segment_id})
+                return
+
             subsegments = data.pop("subsegments", None)
             words = data.pop("words", None)
             if subsegments and len(subsegments) >= 2 and words and evt.channel != "mic":
@@ -234,6 +245,30 @@ class Pipeline:
             })
 
     # ----------------------------------------------------- final splitting
+
+    @staticmethod
+    def _hallucination_reason(data: dict) -> str | None:
+        """Noise-gated final filter using Whisper's own confidence signals.
+
+        Measured on this machine (experiments/results/hallucination_calib.json):
+        real Indonesian/English speech decodes with language_probability 1.00
+        while white noise and room tone never exceed 0.29 and flip the
+        detected language randomly (pt/es/ja). Noise hallucinations are
+        exactly the phantom phrases users see ("Thank you", "Terima kasih").
+        """
+        text = (data.get("text") or "").strip()
+        if not text:
+            return "empty text"
+        lp = data.get("language_probability") or 0.0
+        lang = data.get("language") or ""
+        alp = data.get("avg_logprob") or 0.0
+        if lp < 0.5:
+            return f"language_probability {lp:.2f} < 0.5"
+        if lang not in ("id", "en"):
+            return f"unexpected language '{lang}' (deployment is id/en)"
+        if alp < -1.2:
+            return f"avg_logprob {alp:.2f} < -1.2"
+        return None
 
     def _assign_speaker(self, channel: str, embedding,
                         duration_seconds: float) -> tuple[str, float]:
