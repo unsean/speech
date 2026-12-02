@@ -134,14 +134,25 @@ class Pipeline:
         self._broadcast({"type": "level", "channel": kind,
                          "rms": round(rms, 5), "peak": round(peak, 4),
                          "wallclock": wallclock})
-        # noise-floor gate: near-silent noise (mic hiss, room tone at -60dB)
-        # still occasionally fires the neural VAD, and Whisper then fills the
+        # adaptive noise-floor gate: near-silent noise (mic hiss, room tone)
+        # occasionally fires the neural VAD, and Whisper then fills the
         # "utterance" with textbook hallucinations ("Terima kasih telah
-        # menonton!"). Measured mic noise floor here peaks at rms ~0.0006
-        # while even quiet real speech sits above ~0.01, so 0.002 is a wide,
-        # safe margin. Gating to zeros (not dropping) keeps stream timing
-        # continuous.
-        if rms < 0.002 and len(pcm):
+        # menonton!"). The floor adapts per channel because rooms differ:
+        # the 20th percentile of recent block levels tracks the noise floor
+        # (speech occupies the upper percentiles), and the gate sits 3x
+        # above it, bounded to [0.002, 0.01] - measured mic hiss peaks at
+        # ~0.0006 while even quiet real speech exceeds ~0.01. Gating to
+        # zeros (not dropping) keeps stream timing continuous.
+        hist = ch.setdefault("rms_history", [])
+        hist.append(rms)
+        if len(hist) > 200:  # ~20s at the 100ms capture cadence
+            hist.pop(0)
+        if len(hist) >= 20:
+            floor_est = sorted(hist)[len(hist) // 5]  # 20th percentile
+            gate = min(0.01, max(0.002, 3.0 * floor_est))
+        else:
+            gate = 0.002
+        if rms < gate and len(pcm):
             pcm = np.zeros_like(pcm)
         events = ch["vad"].feed(pcm)
         ch["transcriber"].feed_audio(pcm, events, wallclock)

@@ -132,8 +132,49 @@ class InferenceWorker(threading.Thread):
 
         if len(times) < 2:
             return None
+
+        # boundary refinement: detection localizes a change within roughly
+        # +-0.5-1s (window smear), but real turn changes almost always happen
+        # at a micro-pause. Snap each boundary to the deepest energy valley
+        # within +-0.75s - the pause itself - then rebuild slices at the
+        # refined positions. This is what stops the first word or two of the
+        # next speaker leaking into the previous speaker's transcript piece.
+        bounds = [t[0] for t in times[1:]]
+        snapped = [self._snap_to_energy_valley(audio, b) for b in bounds]
+        if snapped != bounds:
+            times = [(0.0, snapped[0])]
+            for i in range(1, len(snapped)):
+                times.append((snapped[i - 1], snapped[i]))
+            times.append((snapped[-1], dur))
+            times = merge_short_subsegments(times)
+            if len(times) < 2:
+                return None
+            slices = [audio[int(s_ * 16000):int(e_ * 16000)] for s_, e_ in times]
+            sub_embs = self.embedder.embed_batch(slices)
+
         return [{"start": s_, "end": e_, "embedding": emb}
                 for (s_, e_), emb in zip(times, sub_embs)]
+
+    @staticmethod
+    def _snap_to_energy_valley(audio, boundary: float,
+                               search: float = 0.75, frame: float = 0.025) -> float:
+        """Return the lowest-energy time within +-search seconds of boundary."""
+        import numpy as np
+        rate = 16000
+        fw = max(1, int(frame * rate))
+        lo = max(0, int((boundary - search) * rate))
+        hi = min(len(audio), int((boundary + search) * rate))
+        if hi - lo < fw * 2:
+            return boundary
+        best_t, best_e = boundary, None
+        pos = lo
+        while pos + fw <= hi:
+            e = float(np.sqrt(np.mean(audio[pos:pos + fw] ** 2)))
+            if best_e is None or e < best_e:
+                best_e = e
+                best_t = (pos + fw / 2) / rate
+            pos += fw
+        return best_t
 
     def run(self) -> None:
         while not self._stop_event.is_set():
