@@ -120,8 +120,9 @@ def main() -> None:
     ap.add_argument("--wav", required=True)
     ap.add_argument("--ref", default=None)
     ap.add_argument("--model", default="small")
-    ap.add_argument("--speed", type=float, default=2.0,
-                    help="0 = as fast as possible; >=2 recommended so inference keeps up")
+    ap.add_argument("--speed", type=float, default=1.0,
+                    help="playback pacing vs realtime; >=2 starves the worker"
+                         " so the partial check fails spuriously")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 

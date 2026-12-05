@@ -38,6 +38,12 @@ class Pipeline:
             confirm_embedding_seconds=cfg.diarization.confirm_embedding_seconds,
             max_speakers=cfg.diarization.max_speakers,
             weak_threshold=cfg.diarization.weak_threshold,
+            instant_new_seconds=cfg.diarization.instant_new_seconds,
+            instant_new_sim=cfg.diarization.instant_new_sim,
+            drift_update_sim=cfg.diarization.drift_update_sim,
+            clone_reject_sim=cfg.diarization.clone_reject_sim,
+            pending_ttl_seconds=cfg.diarization.pending_ttl_seconds,
+            max_pending=cfg.diarization.max_pending,
         )
         self.worker: InferenceWorker | None = None
         self.capture = CaptureManager()
@@ -45,6 +51,11 @@ class Pipeline:
         # per-channel processing state, created in start()
         self.channels: dict[str, dict] = {}
         self.running = False
+        # session generation: incremented on every start(). Jobs still in
+        # flight from a previous session must not emit events into the new
+        # transcript - their results still route back to their own (dead)
+        # transcriber for correct accounting, but the events are dropped here
+        self._generation = 0
         # last emitted short-final text per channel, for phantom-repeat
         # suppression: stationary noise makes Whisper emit the identical
         # short artifact phrase over and over; people do not
@@ -88,6 +99,9 @@ class Pipeline:
         self.session.start()
         self.clusterer.reset()
         self.channels = {}
+        self._last_short_final.clear()
+        self._generation += 1
+        gen = self._generation
 
         def make_cb(kind):
             return lambda pcm, wc: self._feed(kind, pcm, wc)
@@ -102,7 +116,7 @@ class Pipeline:
                 "transcriber": StreamingTranscriber(
                     channel=kind,
                     cfg=self.cfg.asr,
-                    emit=self._on_transcript_event,
+                    emit=lambda evt, g=gen: self._on_transcript_event(evt, g),
                     enqueue_job=self.worker.submit,
                     extract_embeddings=(kind != "mic"),
                 ),
@@ -118,6 +132,12 @@ class Pipeline:
 
     def stop(self) -> None:
         self.capture.stop_all()
+        # finalize whatever utterance was still open: capture is dead, so
+        # the VAD can never emit the end event and the last thing anyone
+        # said would silently vanish. The final jobs still process normally
+        # (same generation), so the closing transcripts reach the UI.
+        for ch in self.channels.values():
+            ch["transcriber"].flush()
         self.running = False
         self.channels.clear()
         self._broadcast({"type": "state", "state": "idle"})
@@ -154,10 +174,14 @@ class Pipeline:
         # above it, bounded to [0.002, 0.01] - measured mic hiss peaks at
         # ~0.0006 while even quiet real speech exceeds ~0.01. Gating to
         # zeros (not dropping) keeps stream timing continuous.
+        # Only quiet-ish blocks may feed the estimate: without the cap,
+        # sustained speech pushes the 20th percentile into the speech band
+        # and the gate starts eating quiet words mid-sentence.
         hist = ch.setdefault("rms_history", [])
-        hist.append(rms)
-        if len(hist) > 200:  # ~20s at the 100ms capture cadence
-            hist.pop(0)
+        if rms < 0.02:
+            hist.append(rms)
+            if len(hist) > 200:  # ~20s at the 100ms capture cadence
+                hist.pop(0)
         if len(hist) >= 20:
             floor_est = sorted(hist)[len(hist) // 5]  # 20th percentile
             gate = min(0.01, max(0.002, 3.0 * floor_est))
@@ -169,20 +193,31 @@ class Pipeline:
         ch["transcriber"].feed_audio(pcm, events, wallclock)
 
     def _on_worker_result(self, job, result) -> None:
+        # route back to the transcriber that enqueued the job (it carries a
+        # back-reference) rather than by channel name: after a restart the
+        # channel name maps to a NEW transcriber whose accounting/events a
+        # stale result must not touch
+        target = getattr(job, "transcriber", None)
+        if target is not None:
+            target.handle_result(job, result)
+            return
         ch = self.channels.get(job.channel)
         if ch is not None:
             ch["transcriber"].handle_result(job, result)
 
     # ------------------------------------------------------------- events
 
-    def _on_transcript_event(self, evt: TranscriptEvent) -> None:
+    def _on_transcript_event(self, evt: TranscriptEvent,
+                             generation: int | None = None) -> None:
         """Runs on the inference worker thread (finals) or capture thread
         (utterance_start). Keep it fast."""
+        if generation is not None and generation != self._generation:
+            return  # stale job finishing after a session restart
         data = dict(evt.data)
         embedding = data.pop("embedding", None)
 
         if evt.type == "partial":
-            self.session.update_partial(evt.segment_id, {
+            self.session.update_partial(evt.channel, evt.segment_id, {
                 **data, "channel": evt.channel, "segment_id": evt.segment_id,
             })
             # speaker attribution hint: mic is always the user; loopback gets the
@@ -201,7 +236,7 @@ class Pipeline:
                 # transcript, and retract whatever partial bubble is showing
                 print(f"[pipeline] dropped final ({reason}): "
                       f"{(data.get('text') or '')[:60]!r}", flush=True)
-                self.session.drop_partial(evt.segment_id)
+                self.session.drop_partial(evt.channel, evt.segment_id)
                 self._broadcast({"type": "dropped", "channel": evt.channel,
                                  "segment_id": evt.segment_id})
                 return
@@ -235,7 +270,7 @@ class Pipeline:
             }
             self._broadcast(out)
         elif evt.type == "dropped":
-            self.session.drop_partial(evt.segment_id)
+            self.session.drop_partial(evt.channel, evt.segment_id)
             self._broadcast({"type": "dropped", "channel": evt.channel,
                              "segment_id": evt.segment_id,
                              **{k: v for k, v in data.items()
@@ -252,40 +287,48 @@ class Pipeline:
     # ----------------------------------------------------- final splitting
 
     def _hallucination_reason(self, data: dict, channel: str) -> str | None:
-        """Noise-phantom final filter using Whisper's own confidence signals
-        plus repetition behavior.
+        """Phantom final filter - deliberately biased toward RECALL.
 
         Measured on this machine (experiments/results/hallucination_calib.json,
-        noise_realism_calib.jsonl):
-          real id/en speech, even at 5 percent volume: lp ~1.00, alp >= -0.3
-          white/pink noise and room tone:              lp <= 0.31
-          music/harmonic noise phantom ("Thank you"):  lp 0.62-0.69, alp ~-0.62
-          short real speech (1.2 s):                   lp ~0.80, alp ~-0.69
-        Music phantoms and short real speech overlap on either signal alone,
-        so the gate is the combination: moderate lp AND poor confidence.
+        noise_realism_calib.jsonl) plus live-meeting evidence:
+          real clean id/en speech:                 lp ~1.00, alp >= -0.3
+          real Zoom meeting speech (compressed):   lp 0.28-0.73, alp -0.57..-0.99
+          white/pink noise and room tone:          lp <= 0.31
+          music/harmonic noise phantom:            lp 0.62-0.69, alp ~-0.62
+
+        Compressed meeting audio overlaps the phantom range on every signal
+        (and no_speech_prob stays 0.0 even on pure noise, so it cannot help).
+        The earlier lp<0.5 / lp<0.75&alp<-0.55 gates deleted real utterances
+        wholesale, so only deep-uncertainty output is dropped now; the
+        stationary-phantom burden is carried by the upstream gates (VAD,
+        adaptive RMS floor, repetition collapse) and the identical-repeat
+        signature below.
         """
+        f = self.cfg.filter
         text = (data.get("text") or "").strip()
         if not text:
             return "empty text"
+        if not any(c.isalnum() for c in text):
+            return f"no speech content: {text!r}"
         lp = data.get("language_probability") or 0.0
         lang = data.get("language") or ""
         alp = data.get("avg_logprob") or 0.0
-        if lp < 0.5:
-            return f"language_probability {lp:.2f} < 0.5"
-        if lang not in ("id", "en"):
-            return f"unexpected language '{lang}' (deployment is id/en)"
-        if alp < -1.2:
-            return f"avg_logprob {alp:.2f} < -1.2"
-        if lp < 0.75 and alp < -0.55:
-            return f"phantom zone: lp {lp:.2f} + alp {alp:.2f}"
+        if lp < f.lp_drop:
+            return f"language_probability {lp:.2f} < {f.lp_drop}"
+        if lang not in ("id", "en") and lp < f.foreign_lang_lp:
+            return f"unexpected language '{lang}' with weak lp {lp:.2f}"
+        if alp < f.alp_drop:
+            return f"avg_logprob {alp:.2f} < {f.alp_drop}"
 
         # identical short standalone utterances repeated back-to-back on one
-        # channel are a stationary-noise signature, not conversation
+        # channel are a stationary-noise signature, not conversation - this
+        # also carries the music-phantom case, whose texts recur verbatim
         norm = " ".join(text.lower().strip(".!?, ").split())
-        if len(norm.split()) <= 5:
+        if len(norm.split()) <= f.repeat_max_words:
             last = self._last_short_final.get(channel)
-            if last and last[1] == norm and time.time() - last[0] < 30:
-                return f"identical short final repeated within 30s: {norm!r}"
+            if last and last[1] == norm and time.time() - last[0] < f.repeat_window_seconds:
+                return (f"identical short final repeated within "
+                        f"{f.repeat_window_seconds:.0f}s: {norm!r}")
         return None
 
     def _note_final_text(self, channel: str, text: str) -> None:
@@ -294,12 +337,14 @@ class Pipeline:
             self._last_short_final[channel] = (time.time(), norm)
 
     def _assign_speaker(self, channel: str, embedding,
-                        duration_seconds: float) -> tuple[str, float]:
+                        duration_seconds: float,
+                        can_shape: bool = True) -> tuple[str, float]:
         if channel == "mic":
             return self.cfg.capture.mic_label, 1.0
         return self.clusterer.assign(
             embedding, duration_seconds,
             fallback_label=self.session.last_speaker(channel),
+            can_shape=can_shape,
         )
 
     def _finalize_one(self, evt, data, embedding, duration_seconds,
@@ -307,11 +352,18 @@ class Pipeline:
         """Cluster attribution + session bookkeeping for one final piece
         (a whole utterance, or one subsegment of a split). Returns the
         broadcastable record."""
-        speaker, sim = self._assign_speaker(evt.channel, embedding, duration_seconds)
+        d = self.cfg.diarization
+        can_shape = ((data.get("language_probability") or 0.0) >= d.shape_min_lp
+                     and (data.get("avg_logprob") or 0.0) >= d.shape_min_alp)
+        speaker, sim = self._assign_speaker(evt.channel, embedding,
+                                            duration_seconds, can_shape=can_shape)
         self.session.remember_speaker(evt.channel, speaker)
         record = {
             **data,
             "text": text,
+            "low_confidence": bool(
+                (data.get("language_probability") or 0.0) < self.cfg.filter.low_conf_lp
+                or (data.get("avg_logprob") or 0.0) < self.cfg.filter.low_conf_alp),
             "channel": evt.channel,
             "segment_id": evt.segment_id,
             "speaker_label": speaker,
@@ -326,7 +378,7 @@ class Pipeline:
         record.pop("embedding", None)
         record.pop("subsegments", None)
         record.pop("words", None)
-        self.session.add_final(evt.segment_id, record)
+        self.session.add_final(evt.channel, evt.segment_id, record)
         return record
 
     def _emit_split_final(self, evt, data, subsegments, words) -> bool:

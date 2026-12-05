@@ -154,7 +154,9 @@ class TranscriptServer:
 
         @app.post("/api/stop")
         async def stop():
-            self.pipeline.stop()
+            # stop() joins capture threads (up to ~2s each) - blocking the
+            # event loop that long would freeze every connected client
+            await asyncio.to_thread(self.pipeline.stop)
             return {"ok": True}
 
         @app.post("/api/speakers/reset")
@@ -171,10 +173,13 @@ class TranscriptServer:
 
         @app.get("/api/export.txt")
         async def export_txt():
+            # timestamped filename: repeated exports no longer overwrite
+            # each other in the downloads folder
+            stamp = time.strftime("%Y%m%d-%H%M%S")
             return PlainTextResponse(
                 self.pipeline.session.export_txt(),
                 headers={"Content-Disposition":
-                         "attachment; filename=transcript.txt"})
+                         f"attachment; filename=transcript-{stamp}.txt"})
 
         @app.get("/api/latency")
         async def latency():

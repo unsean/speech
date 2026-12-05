@@ -109,8 +109,10 @@ class OnlineSpeakerClusterer:
                  weak_threshold: float = 0.45,
                  pending_ttl_seconds: float = 45.0,
                  max_pending: int = 3,
-                 instant_new_seconds: float = 2.5,
-                 instant_new_sim: float = 0.3):
+                 instant_new_seconds: float = 3.0,
+                 instant_new_sim: float = 0.25,
+                 drift_update_sim: float = 0.5,
+                 clone_reject_sim: float = 0.30):
         self.threshold = similarity_threshold
         self.momentum = centroid_momentum
         self.min_seconds = min_embedding_seconds
@@ -126,11 +128,23 @@ class OnlineSpeakerClusterer:
         # same voice long slices essentially never drop under ~0.45, while
         # different clean voices sit at 0.1-0.29. Blended/overlapped audio
         # correlates moderately with its constituent voices (0.3-0.6), so it
-        # does not pass this bar - it still needs confirmation. Without this
-        # tier every genuinely new speaker was mislabeled until their second
-        # utterance, which dominates the user-visible error rate in practice.
+        # does not pass this bar - it still needs confirmation. Tightened
+        # (2.5s/0.3 -> 3.0s/0.25) after live meetings showed a single degraded
+        # embedding cloning an existing speaker instantly.
         self.instant_seconds = instant_new_seconds
         self.instant_sim = instant_new_sim
+        # weak joins (sim in [weak, threshold)) normally only borrow the label
+        # for display; once the match reaches this bar AND the embedding is
+        # confident, it also updates the centroid - this is what lets the
+        # cluster track a voice that drifts (codec artefacts, mic-mode
+        # changes) instead of splitting into a clone speaker
+        self.drift_update_sim = drift_update_sim
+        # pair-confirmation must not clone an existing speaker: when the
+        # matched pair still weak-matches a centroid at this level or above,
+        # the "new voice" is the old voice shifted by codec/echo. Measured
+        # different-voice sims top out ~0.29, so this band is mostly
+        # same-voice-under-degradation.
+        self.clone_reject_sim = clone_reject_sim
         self.speakers: dict[str, dict] = {}  # label -> {centroid, count}
         self._counter = 0
         # assign() runs on the inference worker thread while reset() can be
@@ -152,30 +166,35 @@ class OnlineSpeakerClusterer:
 
     def assign(self, embedding: np.ndarray | None,
                duration_seconds: float,
-               fallback_label: str | None = None) -> tuple[str, float]:
+               fallback_label: str | None = None,
+               can_shape: bool = True) -> tuple[str, float]:
         """Return (speaker_label, similarity).
 
         Trust levels:
         - below ``min_seconds``: vote only (join existing, never shape)
-        - ``min_seconds``..``confirm_seconds``: join + update centroids
-        - ``confirm_seconds``+ : may additionally create speakers, but only
-          with confirmation - a second independent embedding matching this
-          one within the pending window. This kills the speaker-explosion
-          failure mode where every noisy/overlapped utterance spawned a new
-          cluster (real meetings produced dozens of phantom speakers).
+        - ``min_seconds``..``confirm_seconds``: join existing, never shape
+        - ``confirm_seconds``+ AND ``can_shape`` (the utterance's transcript
+          did not read as phantom-tier): may create speakers - with a second
+          independent embedding matching within the pending window, or
+          instantly on decisive new-voice evidence.
+        ``can_shape`` comes from the hallucination filter's signals so that
+        phantom-quality audio can borrow a label for display but can never
+        create clusters or move centroids.
         """
-        import time as _time
-
         if embedding is None:
             return (fallback_label or "UNKNOWN"), 0.0
         with self._lock:
             return self._assign_locked(embedding, duration_seconds,
-                                       fallback_label)
+                                       fallback_label, can_shape)
 
-    def _assign_locked(self, embedding, duration_seconds, fallback_label):
+    def _assign_locked(self, embedding, duration_seconds, fallback_label,
+                       can_shape):
         import time as _time
         reliable = duration_seconds >= self.min_seconds
-        confident = duration_seconds >= self.confirm_seconds
+        # shaping (centroid updates, cluster creation, pending parking)
+        # requires BOTH enough audio and transcript confidence - a phantom
+        # or heavily degraded utterance must not bend cluster geometry
+        confident = duration_seconds >= self.confirm_seconds and can_shape
 
         best_label, best_sim = None, -1.0
         for label, spk in self.speakers.items():
@@ -187,10 +206,11 @@ class OnlineSpeakerClusterer:
         if best_label is not None and best_sim >= self.threshold:
             if reliable:
                 spk = self.speakers[best_label]
-                spk["centroid"] = (self.momentum * spk["centroid"]
-                                   + (1 - self.momentum) * embedding)
-                spk["centroid"] /= np.linalg.norm(spk["centroid"])
                 spk["count"] += 1
+                if confident:
+                    spk["centroid"] = (self.momentum * spk["centroid"]
+                                       + (1 - self.momentum) * embedding)
+                    spk["centroid"] /= np.linalg.norm(spk["centroid"])
             self.decision_log.append({"label": best_label, "sim": best_sim,
                                       "decision": "join" if reliable else "join_short"})
             return best_label, best_sim
@@ -204,8 +224,10 @@ class OnlineSpeakerClusterer:
         # ---- case 3: decisive new-voice evidence - long clean embedding
         # that matches nobody even weakly. Instant creation, no confirmation
         # needed: same-voice embeddings at this duration do not score this
-        # low unless the audio itself is broken.
-        if (best_label is not None and duration_seconds >= self.instant_seconds
+        # low unless the audio itself is broken - and `confident` now also
+        # requires the transcript to not look phantom-tier.
+        if (best_label is not None and confident
+                and duration_seconds >= self.instant_seconds
                 and best_sim < self.instant_sim):
             label = self._new_label()
             self.speakers[label] = {"centroid": embedding.copy(), "count": 1}
@@ -221,12 +243,29 @@ class OnlineSpeakerClusterer:
             for slot in self.pending:
                 sim = float(np.dot(embedding, slot["emb"]))
                 if sim >= self.threshold:
-                    # two independent sightings of the same voice - confirmed
+                    self.pending.remove(slot)
+                    # two sightings of one voice - but do NOT clone an
+                    # existing speaker: when the pair still weak-matches a
+                    # centroid above clone_reject_sim, these are embeddings
+                    # of that voice degraded by codec/echo, not a new person.
+                    # Observed live: a single Zoom speaker split into
+                    # SPEAKER_00 + SPEAKER_01 because his shifted embeddings
+                    # matched each other but not the existing centroid.
+                    if best_label is not None and best_sim >= self.clone_reject_sim:
+                        spk = self.speakers[best_label]
+                        spk["centroid"] = (self.momentum * spk["centroid"]
+                                           + (1 - self.momentum) * embedding)
+                        spk["centroid"] /= np.linalg.norm(spk["centroid"])
+                        spk["count"] += 1
+                        self.decision_log.append(
+                            {"label": best_label, "sim": best_sim,
+                             "decision": "join_drifted"})
+                        return best_label, best_sim
+                    # confirmed genuinely-new voice
                     label = self._new_label()
                     centroid = slot["emb"] + embedding
                     centroid /= np.linalg.norm(centroid)
                     self.speakers[label] = {"centroid": centroid, "count": 2}
-                    self.pending.remove(slot)
                     self.decision_log.append({"label": label, "sim": sim,
                                               "decision": "new_confirmed"})
                     return label, sim
@@ -252,8 +291,16 @@ class OnlineSpeakerClusterer:
                                       "sim": best_sim, "decision": "fallback_short"})
 
         # ---- unconfirmed: display as nearest weak match if plausible,
-        # otherwise whoever spoke last - never a new label
+        # otherwise whoever spoke last - never a new label. A confident
+        # embedding this close to a cluster is the same voice under degraded
+        # audio, so it also nudges the centroid (drift tracking).
         if best_label is not None and best_sim >= self.weak_threshold:
+            if confident and best_sim >= self.drift_update_sim:
+                spk = self.speakers[best_label]
+                spk["centroid"] = (self.momentum * spk["centroid"]
+                                   + (1 - self.momentum) * embedding)
+                spk["centroid"] /= np.linalg.norm(spk["centroid"])
+                spk["count"] += 1
             return best_label, best_sim
         return (fallback_label or best_label or "UNKNOWN"), best_sim
 

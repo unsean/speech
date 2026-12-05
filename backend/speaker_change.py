@@ -33,8 +33,10 @@ HOP_SECONDS = 0.5
 # same-voice different-content bottoms out ~0.47, well above it.
 DIP_THRESHOLD_OVERLAP = 0.5
 DIP_THRESHOLD_BRIDGED = 0.33
-# a change smeared across adjacent window pairs counts as one event
-MERGE_GAP_WINDOWS = 2
+# evidence midpoints closer than this belong to the same physical change:
+# one transition generates several low-sim pairs spread across ~1.5s
+# (the window-length smear)
+MERGE_GAP_SECONDS = 1.75
 # subsegments shorter than this are merged into their neighbor - they carry
 # too little voice for a reliable embedding anyway
 MIN_SUBSEGMENT_SECONDS = 1.0
@@ -114,13 +116,11 @@ def detect_change_points(embeddings: list[np.ndarray | None],
     if not evidence:
         return []
 
-    # cluster evidence points belonging to the same physical change - one
-    # transition generates several low-sim pairs whose midpoints spread
-    # across ~1.5s (the window length smear)
+    # cluster evidence points belonging to the same physical change
     evidence.sort()
     groups: list[list[tuple[float, float]]] = [[evidence[0]]]
     for pt in evidence[1:]:
-        if pt[0] - groups[-1][-1][0] <= 1.75:
+        if pt[0] - groups[-1][-1][0] <= MERGE_GAP_SECONDS:
             groups[-1].append(pt)
         else:
             groups.append([pt])

@@ -234,7 +234,7 @@ function langBadge(lang) {
   return `<span class="lang-badge">${lang}</span>`;
 }
 
-function addFinal(ev) {
+function addFinal(ev, isReplay) {
   $("empty-state")?.classList.add("hidden");
   // replace the partial element for this utterance if one exists
   const key = ev.channel + ":" + ev.segment_id;
@@ -249,12 +249,16 @@ function addFinal(ev) {
   }
   const seg = document.createElement("div");
   seg.className = "seg final";
+  // degraded audio still gets transcribed (recall over precision) but the
+  // line is dimmed so a possibly-wrong sentence never reads as certain
+  if (ev.low_confidence) seg.classList.add("low-conf");
   const time = new Date((ev.wallclock_end || Date.now() / 1000) * 1000);
   seg.innerHTML = `
     <div class="meta">
       <span class="speaker ${speakerClass(label)}" data-raw="${label}">${escapeHtml(speakerName(label))}</span>
       <span>${time.toLocaleTimeString()}</span>
       ${langBadge(ev.language)}
+      ${ev.low_confidence ? '<span class="conf-badge" title="low confidence audio">?</span>' : ""}
     </div>
     <div class="text">${escapeHtml(ev.text)}</div>`;
   insertChronological(seg, ev.wallclock_start);
@@ -263,8 +267,10 @@ function addFinal(ev) {
   $("stat-segments").textContent = state.segCount;
   $("stat-words").textContent = state.wordCount;
   // user-facing latency = time from utterance end to final text on screen
+  // (skipped for replayed history - those latencies describe the past,
+  // not current system responsiveness)
   const lat = ev.finalization_latency_ms;
-  if (lat != null) {
+  if (lat != null && !isReplay) {
     state.latencySamples.push(lat);
     if (state.latencySamples.length > 20) state.latencySamples.shift();
     updateLatencyPill();
@@ -419,11 +425,10 @@ async function stopCapture() {
   setUi("idle");
   stopDurationTimer();
   for (const ch of ["mic", "loopback"]) { waveIdle(ch, true); setSourceState(ch, "off"); }
-  // finalize leftover partials visually
-  for (const key of Object.keys(state.activePartials)) {
-    state.activePartials[key].classList.remove("partial");
-    delete state.activePartials[key];
-  }
+  // leftover partials are deliberately NOT orphaned here: the backend
+  // flushes open utterances on stop, so their finals (or dropped events)
+  // arrive moments later and must still find the bubble to replace it -
+  // orphaning them would duplicate the closing lines of the transcript
 }
 
 // ---------------------------------------------------------------- websocket
@@ -440,7 +445,10 @@ function connectWs() {
       if (st.running) {
         setUi("listening");
         startDurationTimer();
-        for (const kind of st.channels || []) { setSourceState(kind, "live"); waveIdle(kind, false); }
+        // /api/status exposes capture as {kind: {alive, ...}}, not a list
+        for (const [kind, info] of Object.entries(st.capture || {})) {
+          if (info && info.alive) { setSourceState(kind, "live"); waveIdle(kind, false); }
+        }
       } else {
         setUi(st.models_ready ? "idle" : "loading");
       }
@@ -463,6 +471,24 @@ function connectWs() {
 
 function handleEvent(ev) {
   switch (ev.type) {
+    case "sync": {
+      // full server state on connect: without this, refreshing the browser
+      // (or joining mid-meeting) wiped the visible transcript even though
+      // the server carefully kept it. Replay history, then live events
+      // continue on top.
+      state.speakers = {};
+      state.speakerOrder = [];
+      for (const [label, name] of Object.entries(ev.speaker_names || {})) {
+        state.speakers[label] = name;
+        if (label !== "You") state.speakerOrder.push(label);
+      }
+      for (const seg of ev.segments || []) {
+        addFinal({ ...seg, type: "final" }, true);
+      }
+      renderSpeakers();
+      break;
+    }
+
     case "level":
       pushLevel(ev.channel, ev.rms);
       break;
@@ -521,12 +547,11 @@ function handleEvent(ev) {
       break;
 
     case "speakers_reset":
-      // server forgot all voice centroids. The transcript text is history
-      // and stays - but the speaker legend starts over, and so does the
-      // label->name mapping (reset means the old assignments were wrong,
-      // which is the whole point of the button)
-      state.speakers = state.speakers.You !== undefined ? { You: "You" } : {};
-      state.speakerOrder = [];
+      // server forgot all voice centroids, but label numbering continues -
+      // so old labels never get reused and the user's manual renames stay
+      // valid for the history they describe. Only the legend ordering
+      // restarts; wiping names would destroy rename work the user did
+      // mid-meeting (and the server keeps them too - export stays consistent)
       updateSpeakerNames();
       renderSpeakers();
       toast("Speakers cleared - new voices enroll fresh", "success");
@@ -572,7 +597,10 @@ window.addEventListener("DOMContentLoaded", () => {
     const blob = new Blob([text], { type: "text/plain" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "transcript.txt";
+    // honor the server's timestamped filename so exports don't overwrite
+    const dispo = res.headers.get("Content-Disposition") || "";
+    const m = dispo.match(/filename=([^;\s]+)/);
+    a.download = m ? m[1] : "transcript.txt";
     a.click();
     toast("Transcript downloaded", "success");
   };

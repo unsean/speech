@@ -352,6 +352,18 @@ main {
   letter-spacing: 0.04em;
 }
 
+/* low-confidence final: degraded audio kept for recall, shown dimmed so a
+   possibly-wrong line never reads as certain */
+.seg.low-conf .text { opacity: 0.55; font-style: italic; }
+.conf-badge {
+  font-size: 0.62rem;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  width: 14px; height: 14px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+
 /* ----------------------------------------------------------------- toast */
 
 #toast-wrap {

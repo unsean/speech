@@ -10,6 +10,7 @@ more than one window even in the worst case.
 
 from __future__ import annotations
 
+import itertools
 import queue
 import threading
 
@@ -23,20 +24,53 @@ class InferenceWorker(threading.Thread):
         self.embedder = embedder
         self.on_result = on_result      # callback(job, result)
         self.language = language        # None -> auto-detect (bilingual)
-        self.jobs: queue.Queue = queue.Queue()
+        # priority queue: finals (prio 0) jump ahead of queued progressive
+        # passes (prio 1). A progressive draft is throwaway work - letting it
+        # delay the authoritative final transcript directly inflated the
+        # finalization latency whenever both channels had jobs queued.
+        # The sequence number keeps same-priority jobs FIFO and prevents
+        # tuple comparison from ever reaching the job objects.
+        self.jobs: queue.PriorityQueue = queue.PriorityQueue()
+        self._seq = itertools.count()
         self._stop_event = threading.Event()
         self.jobs_processed = 0
 
     def submit(self, job: ASRJob) -> None:
-        self.jobs.put(job)
+        prio = 0 if job.kind == "final" else 1
+        self.jobs.put((prio, next(self._seq), job))
 
     def stop(self) -> None:
         self._stop_event.set()
-        self.jobs.put(None)
+        self.jobs.put((0, next(self._seq), None))
 
     # utterances below this length carry a single voice reliably enough that
     # change analysis is skipped entirely
     ANALYSIS_MIN_SECONDS = 3.0
+
+    @staticmethod
+    def _voiced_region(audio):
+        """Trim leading/trailing low-energy audio before embedding.
+
+        The utterance slice includes VAD padding (~200ms each side) plus any
+        trailing silence the pad did not cover. Embeddings computed over
+        silence-contaminated edges are measurably less reliable, so only the
+        energized core (100ms blocks above an adaptive floor, same rule as
+        the change-analysis gating) goes to the embedder.
+        """
+        import numpy as np
+        rate, block = 16000, 1600
+        n = len(audio) // block
+        if n < 2:
+            return audio
+        rms = np.array([float(np.sqrt(np.mean(
+            audio[k * block:(k + 1) * block] ** 2))) for k in range(n)])
+        floor = max(0.003, 0.10 * float(rms.max()))
+        act = np.nonzero(rms >= floor)[0]
+        if len(act) == 0:
+            return audio
+        s = max(0, act[0] * block - block // 2)              # keep ~50ms lead-in
+        e = min(len(audio), (act[-1] + 1) * block + block // 2)
+        return audio[s:e]
 
     def _analyze_speaker_changes(self, audio) -> list[dict] | None:
         """Sliding-window embedding analysis of one utterance.
@@ -69,7 +103,7 @@ class InferenceWorker(threading.Thread):
         maxrms = 0.0
         for w in windows:
             if not len(w):
-                fracs.append(0.0)
+                fracs.append((w, 0.0))
                 continue
             r = float(np.sqrt(np.mean(w ** 2)))
             maxrms = max(maxrms, r)
@@ -178,7 +212,7 @@ class InferenceWorker(threading.Thread):
 
     def run(self) -> None:
         while not self._stop_event.is_set():
-            job = self.jobs.get()
+            _, _, job = self.jobs.get()
             if job is None:
                 break
             try:
@@ -189,7 +223,8 @@ class InferenceWorker(threading.Thread):
                                              initial_prompt=job.prompt,
                                              beam_size=job.beam_size)
                 if job.extract_embedding and self.embedder is not None:
-                    result.embedding = self.embedder.embed(job.audio)
+                    result.embedding = self.embedder.embed(
+                        self._voiced_region(job.audio))
                     # speaker-change analysis for long utterances: one VAD
                     # segment can contain several speakers when turns change
                     # without a silence gap. All GPU work stays on this
