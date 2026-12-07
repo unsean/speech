@@ -100,6 +100,11 @@ class ASRJob:
     word_timestamps: bool = False
     cancelled: bool = False
     beam_size: int | None = None   # None -> engine default
+    # back-reference to the owning transcriber: results must route to the
+    # object that enqueued the job, not to whatever channel name is live in
+    # the pipeline now - otherwise a job finishing after a session restart
+    # would corrupt the NEW transcriber's accounting and events
+    transcriber: object | None = None
 
 
 @dataclass
@@ -291,7 +296,18 @@ class StreamingTranscriber:
             job.beam_size = self.cfg.progressive_beam_size
             self.last_job_end_sample = end_sample
             self._inflight_progressive = job
+        job.transcriber = self
         self.enqueue_job(job)
+
+    def flush(self) -> None:
+        """Close any open utterance at the current stream position.
+
+        Called when capture stops: no more audio will arrive, so the VAD can
+        never emit the end event - without this the final utterance of every
+        session silently vanishes instead of being transcribed."""
+        with self.lock:
+            if self.segment_active:
+                self._end_segment(self.ring.abs_pos)
 
     # ----------------------------------------------------------- results
 

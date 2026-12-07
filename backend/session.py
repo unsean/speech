@@ -27,6 +27,10 @@ class Session:
             self.segments.clear()
             self.partials.clear()
             self.last_speaker_by_channel.clear()
+            # cluster labels (SPEAKER_XX) are per-session ephemera: numbering
+            # restarts every session, so a name given to last session's
+            # SPEAKER_00 would otherwise mislabel whoever gets the label next
+            self.speaker_names.clear()
             self.metrics = {k: [] for k in self.metrics}
             self.started_at = time.time()
 
@@ -66,17 +70,20 @@ class Session:
 
     # ------------------------------------------------------------ transcript
 
-    def update_partial(self, segment_id: int, data: dict) -> None:
+    def update_partial(self, channel: str, segment_id: int, data: dict) -> None:
+        # keyed by channel+id: both channels number segments from 1, so a
+        # bare segment_id key would let mic and loopback partials overwrite
+        # each other
         with self.lock:
-            self.partials[segment_id] = data
+            self.partials[f"{channel}:{segment_id}"] = data
 
-    def drop_partial(self, segment_id: int) -> None:
+    def drop_partial(self, channel: str, segment_id: int) -> None:
         with self.lock:
-            self.partials.pop(segment_id, None)
+            self.partials.pop(f"{channel}:{segment_id}", None)
 
-    def add_final(self, segment_id: int, record: dict) -> None:
+    def add_final(self, channel: str, segment_id: int, record: dict) -> None:
         with self.lock:
-            self.partials.pop(segment_id, None)
+            self.partials.pop(f"{channel}:{segment_id}", None)
             self.segments.append(record)
             for key in ("inference_ms", "finalization_latency_ms"):
                 if key in record and isinstance(record[key], (int, float)):
@@ -110,7 +117,10 @@ class Session:
     def export_txt(self) -> str:
         with self.lock:
             lines = []
-            for seg in self.segments:
+            # completion order can deviate from speech order when channels
+            # overlap - the exported transcript must follow the timeline
+            for seg in sorted(self.segments,
+                              key=lambda s: s.get("wallclock_start", 0.0)):
                 ts = time.strftime("%H:%M:%S", time.localtime(seg["wallclock_start"]))
                 # resolve the CURRENT display name so renames apply retroactively
                 name = self.speaker_names.get(seg["speaker_label"],

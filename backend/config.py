@@ -79,6 +79,65 @@ class DiarizationConfig:
     speaker_change_enabled: bool = True
     speaker_change_min_seconds: float = 6.0  # skip sliding-window split below this
     speaker_change_verify_passes: int = 2    # max verification passes per split
+    # instant-creation tier: a long clean embedding matching NO centroid even
+    # weakly is a decisive new voice. Tightened after live meetings showed one
+    # degraded embedding (Zoom compression, echo) cloning a speaker instantly.
+    instant_new_seconds: float = 3.0
+    instant_new_sim: float = 0.25
+    # voice drift tracking: a confident embedding weak-matching a cluster
+    # (drift_update_sim..similarity_threshold) is the same voice under degraded
+    # audio - it folds into that cluster and nudges its centroid instead of
+    # spawning a clone. Below drift_update_sim it is displayed only.
+    drift_update_sim: float = 0.5
+    # embedding trust gate: utterances whose transcript signals read as
+    # phantom-tier (low lp or very low alp) may still JOIN a cluster for
+    # display, but may never create clusters or move centroids
+    shape_min_lp: float = 0.5
+    shape_min_alp: float = -1.0
+    # anti-clone floor: a pending-confirmation pair that still weak-matches an
+    # existing centroid above this level is the SAME voice under degraded
+    # audio, not a new speaker - it folds into that cluster instead. Sits just
+    # above the measured different-voice ceiling (~0.29) so genuinely new
+    # speakers still form.
+    clone_reject_sim: float = 0.30
+    # pending window for second sightings: 45s was too short for real
+    # meetings - a speaker who pauses >45s lost their pending slot and never
+    # earned a label. Capacity raised likewise so several intermittent
+    # speakers can wait for confirmation at once.
+    pending_ttl_seconds: float = 90.0
+    max_pending: int = 5
+
+
+@dataclass
+class FilterConfig:
+    """Final-segment hallucination/phantom filter.
+
+    Calibrated evidence (experiments/results/hallucination_calib.json,
+    noise_realism_calib.jsonl) PLUS the failure mode observed on real Zoom
+    meeting audio:
+      noise phantoms (white/pink/room tone):   lp 0.18-0.31, alp -0.15..-0.60
+      music/reverb phantoms:                   lp 0.28-0.69, alp ~-0.63
+      real clean speech (FLEURS):              lp 0.80-1.00, alp -0.17..-0.69
+      real Zoom speech (compressed, echoey):   lp 0.28-0.73, alp -0.57..-0.99
+
+    Compressed meeting speech overlaps the phantom range on EVERY signal
+    (and no_speech_prob is ~0.0 even on pure noise, so it discriminates
+    nothing). An earlier stricter filter (lp<0.5, lp<0.75&alp<-0.55) was
+    therefore deleting real utterances wholesale. This version drops only
+    deep-uncertainty output; stationary-phantom defense is left to the
+    upstream gates (VAD, adaptive RMS floor, repetition collapse) plus the
+    identical-repeat signature, which catches the looping kind reliably.
+    """
+    lp_drop: float = 0.25           # below this the text is noise-tier
+    foreign_lang_lp: float = 0.4    # non-id/en tag + weak lp -> foreign hallucination
+    alp_drop: float = -1.2          # extreme decoder uncertainty
+    repeat_window_seconds: float = 30.0  # identical short finals within this window
+    repeat_max_words: int = 5            # repeat rule applies to <=N-word texts
+    # below these the transcript is shown but flagged low-confidence in the
+    # UI - degraded audio (codec, echo, quiet voice) is kept for recall but
+    # visually marked so the reader knows it may be wrong
+    low_conf_lp: float = 0.6
+    low_conf_alp: float = -0.8
 
 
 @dataclass
@@ -96,6 +155,7 @@ class Config:
     asr: ASRConfig = field(default_factory=ASRConfig)
     vad: VADConfig = field(default_factory=VADConfig)
     diarization: DiarizationConfig = field(default_factory=DiarizationConfig)
+    filter: FilterConfig = field(default_factory=FilterConfig)
     capture: CaptureConfig = field(default_factory=CaptureConfig)
     host: str = "127.0.0.1"
     port: int = 8765

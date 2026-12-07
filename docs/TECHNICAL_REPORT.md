@@ -263,14 +263,23 @@ Originally every utterance that did not match an existing speaker simply
 created a new one. In real meetings this produced hundreds of phantom speakers
 because embeddings of overlapping speech and noise do not match anyone well.
 The current design is more careful. A new speaker can be created in two ways.
-If the embedding is long and clean and matches nobody even weakly, meaning
-cosine similarity below 0.3, that is treated as decisive evidence of a new
+If the embedding is long, clean, and matches nobody even weakly, meaning
+cosine similarity below 0.25, that is treated as decisive evidence of a new
 voice, because measured data shows same-voice embeddings essentially never
 score that low while different voices sit at 0.11 to 0.29. Otherwise the
 embedding waits in a pending buffer and a speaker is only created when a
-second independent embedding matches it later. Anything unconfirmed gets a
-best-effort label from existing speakers, and the total number of speakers is
-hard-capped.
+second independent embedding matches it later, with one exception that took
+a real meeting failure to find. A voice shifted by codec artefacts or echo
+can match its own pending sightings without ever matching the existing
+cluster, which used to clone one person into two speakers. Now a confirmation
+that still weakly matches an existing speaker (similarity above 0.30) folds
+into that speaker and nudges its centroid instead, so clusters track voice
+drift rather than split. Shaping the map also has a trust gate: embeddings
+from utterances whose transcript reads as phantom-tier may borrow a label
+for display but can never create clusters or move centroids, and centroids
+only absorb longer confident embeddings. Anything unconfirmed gets a
+best-effort label from existing speakers, and the total number of speakers
+is hard-capped.
 
 The harder problem is turn changes without pauses. The VAD segments audio at
 silence, but in real conversation the next person often starts within a

@@ -13,7 +13,11 @@
 ## Verification commands
 - `python scripts/test_devices.py` — audio device sanity
 - `python experiments/streaming_sim.py --wav experiments/datasets/en/000.wav`
-  — end-to-end streaming logic test, exits nonzero on failure
+  — end-to-end streaming logic test, exits nonzero on failure. NOTE: run at
+  real-time pacing (default speed 1.0); --speed >=2 starves the inference
+  worker and the partial-event check fails spuriously.
+- `python experiments/verify_filters.py` — unit checks for the phantom
+  filter + speaker-clustering invariants (no GPU needed)
 - `python experiments/benchmark_models.py` — WER/RTF evidence
 - Server: `python scripts/run_server.py` then http://127.0.0.1:8765
 
