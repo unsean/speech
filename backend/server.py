@@ -31,6 +31,8 @@ class TranscriptServer:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.models_ready = False
         self.models_error: str | None = None
+        self.restart_requested = False
+        self._uvicorn_server = None
 
         from contextlib import asynccontextmanager
 
@@ -62,6 +64,18 @@ class TranscriptServer:
         self.app = FastAPI(title="Bilingual Meeting Transcription",
                            lifespan=lifespan)
         self._register_routes()
+
+    def _reload_models_sync(self) -> None:
+        def progress(m):
+            self._on_pipeline_event({"type": "model_status", "message": m, "ready": False})
+        try:
+            self.pipeline.load_models(progress=progress)
+            self.models_ready = True
+            self._on_pipeline_event({"type": "model_status", "message": "models ready", "ready": True})
+        except Exception as exc:
+            self.models_error = f"{type(exc).__name__}: {exc}"
+            self._on_pipeline_event({"type": "model_status", "message": self.models_error,
+                                     "ready": False, "error": True})
 
     # ---------------------------------------------------------- websocket
 
@@ -113,6 +127,20 @@ class TranscriptServer:
             finally:
                 self.clients.discard(ws)
 
+        @app.websocket("/ws/audio/{channel}")
+        async def ws_audio_endpoint(ws: WebSocket, channel: str):
+            await ws.accept()
+            import numpy as np
+            try:
+                while True:
+                    raw = await ws.receive_bytes()
+                    if not raw:
+                        continue
+                    pcm = np.frombuffer(raw, dtype=np.float32).copy()
+                    self.pipeline.feed_external(channel, pcm, time.time())
+            except WebSocketDisconnect:
+                pass
+
         @app.get("/api/status")
         async def status():
             return {
@@ -123,6 +151,7 @@ class TranscriptServer:
                 "latency": self.pipeline.session.latency_summary(),
                 "config": {
                     "model_size": self.cfg.asr.model_size,
+                    "compute_type": self.cfg.asr.compute_type,
                     "language": self.cfg.asr.language or "auto",
                     "beam_size": self.cfg.asr.beam_size,
                 },
@@ -130,18 +159,26 @@ class TranscriptServer:
 
         @app.post("/api/start")
         async def start(kinds: str = "mic,loopback",
+                        external_channels: str = "",
                         mic_device: int | None = None,
-                        loopback_device: int | None = None):
+                        loopback_device: int | None = None,
+                        loopback_pid: int | None = None,
+                        loopback_proc_name: str | None = None):
             if not self.models_ready:
                 return JSONResponse({"error": "models not ready yet",
                                      "detail": self.models_error}, status_code=409)
             if self.pipeline.running:
                 return {"ok": True, "already": True}
             kind_list = [k.strip() for k in kinds.split(",") if k.strip()]
+            ext_list = [k.strip() for k in external_channels.split(",") if k.strip()]
             overrides = {k: v for k, v in
-                         {"mic": mic_device, "loopback": loopback_device}.items()
+                         {"mic": mic_device,
+                          "loopback": loopback_device,
+                          "loopback_pid": loopback_pid,
+                          "loopback_proc_name": loopback_proc_name}.items()
                          if v is not None}
-            result = await asyncio.to_thread(self.pipeline.start, kind_list, overrides)
+            result = await asyncio.to_thread(
+                self.pipeline.start, kind_list, overrides, ext_list)
             return {"ok": True, **result}
 
         @app.get("/api/devices")
@@ -152,15 +189,95 @@ class TranscriptServer:
             except Exception as exc:
                 return JSONResponse({"error": str(exc)}, status_code=500)
 
+        @app.get("/api/audio-sessions")
+        async def audio_sessions():
+            from .audio_capture import list_audio_sessions
+            try:
+                return await asyncio.to_thread(list_audio_sessions)
+            except Exception as exc:
+                return {"supported": False, "build": 0, "sessions": [], "error": str(exc)}
+
+        @app.post("/api/model")
+        async def switch_model(model_size: str, compute_type: str = "float16"):
+            allowed_models = ("tiny", "base", "small", "medium", "large-v3-turbo")
+            allowed_compute = ("float16", "int8_float16", "int8", "float32")
+            if model_size not in allowed_models or compute_type not in allowed_compute:
+                return JSONResponse({"error": "invalid model_size or compute_type"}, status_code=400)
+            if self.pipeline.running:
+                self.pipeline.stop()
+            self.models_ready = False
+            self.models_error = None
+            await self.broadcast({
+                "type": "model_status",
+                "message": f"loading {model_size} ({compute_type})…",
+                "ready": False,
+                "model_size": model_size,
+                "compute_type": compute_type,
+            })
+
+            def swap():
+                def progress(m):
+                    self._on_pipeline_event({
+                        "type": "model_status", "message": m, "ready": False,
+                        "model_size": model_size, "compute_type": compute_type,
+                    })
+                try:
+                    self.pipeline.reload_asr(model_size, compute_type, progress=progress)
+                    self.models_ready = True
+                    self._on_pipeline_event({
+                        "type": "model_status",
+                        "message": "models ready",
+                        "ready": True,
+                        "model_size": model_size,
+                        "compute_type": compute_type,
+                    })
+                except Exception as exc:
+                    import traceback
+                    traceback.print_exc()
+                    self.models_error = f"{type(exc).__name__}: {exc}"
+                    self._on_pipeline_event({
+                        "type": "model_status",
+                        "message": self.models_error,
+                        "ready": False,
+                        "error": True,
+                    })
+
+            asyncio.create_task(asyncio.to_thread(swap))
+            return {"ok": True, "model_size": model_size, "compute_type": compute_type}
+
         @app.post("/api/stop")
         async def stop():
             self.pipeline.stop()
             return {"ok": True}
 
+        @app.post("/api/restart")
+        async def restart():
+            self.restart_requested = True
+            self.models_ready = False
+            await self.broadcast({"type": "model_status", "message": "restarting backend…", "ready": False})
+            await asyncio.to_thread(self.pipeline.shutdown)
+            if self._uvicorn_server is not None:
+                self._uvicorn_server.should_exit = True
+                return {"ok": True, "mode": "process"}
+            # Fallback when launched directly without run_server.py supervisor
+            self.restart_requested = False
+            self.pipeline = Pipeline(self.cfg, on_event=self._on_pipeline_event)
+            asyncio.create_task(asyncio.to_thread(self._reload_models_sync))
+            return {"ok": True, "mode": "in_process"}
+
         @app.post("/api/speakers/reset")
         async def speakers_reset():
             n = await asyncio.to_thread(self.pipeline.reset_speakers)
             return {"ok": True, "next": n}
+
+        @app.post("/api/speakers/merge")
+        async def speakers_merge(source: str, target: str):
+            if not source or not target or source == target:
+                return JSONResponse({"error": "invalid speaker labels"}, status_code=400)
+            if source == "You" or target == "You":
+                return JSONResponse({"error": "cannot merge mic channel 'You'"}, status_code=400)
+            res = await asyncio.to_thread(self.pipeline.merge_speakers, source, target)
+            return {"ok": True, **res}
 
         @app.post("/api/rename")
         async def rename(label: str, name: str):

@@ -73,7 +73,8 @@ class ASREngine:
 
     def transcribe(self, audio: np.ndarray, language: str | None = None,
                    initial_prompt: str | None = None,
-                   beam_size: int | None = None) -> TranscriptionResult:
+                   beam_size: int | None = None,
+                   word_timestamps: bool = True) -> TranscriptionResult:
         """Transcribe a mono float32 16 kHz window. Deterministic (temp=0)."""
         assert audio.dtype == np.float32
         duration = len(audio) / 16000.0
@@ -92,8 +93,8 @@ class ASREngine:
             # loop attractors, too small to affect normal speech (verified
             # against the benchmark set)
             repetition_penalty=1.1,
-            word_timestamps=True,  # needed for speaker-change text splitting;
-                                   # cost is small vs the encoder pass
+            word_timestamps=word_timestamps,  # needed for speaker-change text splitting;
+                                              # skipped on progressive partials for speed
         )
         # segments is a lazy generator - consume fully inside the timer.
         texts = []

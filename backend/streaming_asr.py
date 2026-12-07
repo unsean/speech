@@ -97,6 +97,7 @@ class ASRJob:
     segment_start_wallclock: float
     segment_end_wallclock: float
     extract_embedding: bool = False
+    word_timestamps: bool = False
     cancelled: bool = False
     beam_size: int | None = None   # None -> engine default
 
@@ -118,12 +119,14 @@ class StreamingTranscriber:
     """
 
     def __init__(self, channel: str, cfg, emit, enqueue_job,
-                 extract_embeddings: bool = True):
+                 extract_embeddings: bool = True,
+                 can_enqueue_progressive=None):
         self.extract_embeddings = extract_embeddings
         self.channel = channel
         self.cfg = cfg                       # ASRConfig
         self.emit = emit                     # callback(TranscriptEvent)
         self.enqueue_job = enqueue_job       # callback(ASRJob)
+        self.can_enqueue_progressive = can_enqueue_progressive
         self.lock = threading.Lock()
 
         self.ring = RingAudio(capacity_seconds=cfg.window_max_seconds + 25.0)
@@ -230,10 +233,12 @@ class StreamingTranscriber:
     def _maybe_progressive(self) -> None:
         if self.pending_jobs > 0:
             return
+        if self.can_enqueue_progressive is not None and not self.can_enqueue_progressive():
+            return
         now = self.ring.abs_pos
         new_samples = now - self.last_job_end_sample
         total = now - self.segment_start_sample
-        if total < int(0.8 * SAMPLE_RATE):
+        if total < int(self.cfg.first_pass_seconds * SAMPLE_RATE):
             return
         # the first pass of an utterance uses a shorter trigger so the user
         # sees text within ~1s of speech onset; later passes use the
@@ -273,6 +278,7 @@ class StreamingTranscriber:
             segment_start_wallclock=self._wallclock_at(self.segment_start_sample),
             segment_end_wallclock=self._wallclock_at(end_sample),
             extract_embedding=extract_embedding,
+            word_timestamps=(kind == "final" and extract_embedding),
         )
         if kind == "final" and self._inflight_progressive is not None:
             # the final pass supersedes any in-flight interim hypothesis;

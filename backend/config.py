@@ -20,7 +20,7 @@ class ASRConfig:
     # tiny/base are unacceptable for Indonesian (44%/37% WER); small 17.4%;
     # medium 10.9%; large-v3-turbo 10.2% at equal-or-better RTF than medium.
     # The RTX 4070 has large latency headroom, so accuracy decides.
-    model_size: str = "large-v3-turbo"  # tiny/base/small/medium/large-v3-turbo
+    model_size: str = "small"          # tiny/base/small/medium/large-v3-turbo
     device: str = "cuda"
     compute_type: str = "float16"      # float16 for GPU, int8 for CPU fallback
     beam_size: int = 3                 # final pass quality
@@ -40,12 +40,11 @@ class ASRConfig:
         "tetap dalam English."
     )
     # Sliding-window streaming parameters:
-    window_max_seconds: float = 15.0   # hard cap per transcription window
-    retranscribe_interval: float = 1.2 # seconds of NEW speech before re-transcribing
-    # first partial appears much sooner than the steady-state cadence:
-    # perceived responsiveness is dominated by time-to-first-text
-    first_pass_seconds: float = 0.9
-    force_commit_seconds: float = 12.0 # commit sub-segment if utterance runs long
+    window_max_seconds: float = 10.0   # hard cap per transcription window
+    retranscribe_interval: float = 1.4 # seconds of NEW speech before re-transcribing
+    # first partial appears sooner than steady-state cadence
+    first_pass_seconds: float = 0.4
+    force_commit_seconds: float = 10.0 # commit sub-segment if utterance runs long
     min_utterance_seconds: float = 0.4 # ignore shorter speech blips
     use_vad_filter_inside_whisper: bool = False  # we do our own VAD upstream
 
@@ -77,13 +76,16 @@ class DiarizationConfig:
     confirm_embedding_seconds: float = 1.5
     max_speakers: int = 10              # beyond this, force-join nearest
     weak_threshold: float = 0.45
+    speaker_change_enabled: bool = True
+    speaker_change_min_seconds: float = 6.0  # skip sliding-window split below this
+    speaker_change_verify_passes: int = 2    # max verification passes per split
 
 
 @dataclass
 class CaptureConfig:
     """Audio input."""
 
-    mic_enabled: bool = True
+    mic_enabled: bool = False
     loopback_enabled: bool = True
     block_ms: int = 100                # capture block size
     mic_label: str = "You"             # mic channel is always the local user

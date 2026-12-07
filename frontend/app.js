@@ -21,6 +21,8 @@ const state = {
   userScrolledUp: false,
   latencySamples: [],
   activePartials: {},     // channel+utterance -> element being updated
+  loopbackMode: "system", // system | tab | window
+  browserAudio: null,     // { stream, ctx, proc, ws } when using browser picker
 };
 
 const WAVE_BARS = 48;
@@ -85,8 +87,19 @@ function setConn(connected, label) {
 }
 
 function setModelStatus(text, ok) {
-  $("model-text").textContent = text;
+  $("model-text").textContent = text ? "· " + text : "";
   $("pill-model").className = "pill" + (ok ? " ok" : "");
+  const sel = $("model-select");
+  if (sel) sel.disabled = !ok || state.ui === "listening" || state.ui === "starting";
+}
+
+function syncModelSelect(modelSize, computeType) {
+  const sel = $("model-select");
+  if (!sel || !modelSize) return;
+  const val = `${modelSize}|${computeType || "float16"}`;
+  if (Array.from(sel.options).some(o => o.value === val)) {
+    sel.value = val;
+  }
 }
 
 function updateLatencyPill() {
@@ -121,11 +134,13 @@ function setUi(next) {
     txt.textContent = "Stop";
     $("empty-state")?.classList.add("hidden");
   }
-  // device selects only editable while idle
+  // device & model selects only editable while idle
   $("mic-device").disabled = next !== "idle" && next !== "loading";
   $("loopback-device").disabled = next !== "idle" && next !== "loading";
   $("src-mic").disabled = next !== "idle" && next !== "loading";
   $("src-loopback").disabled = next !== "idle" && next !== "loading";
+  const modelSel = $("model-select");
+  if (modelSel) modelSel.disabled = !state.modelsReady || next !== "idle";
 }
 
 // capture state per channel: live | error | null (not capturing)
@@ -195,6 +210,35 @@ function renderSpeakers() {
     list.innerHTML = "<em class='muted'>Speakers appear here as they talk</em>";
     return;
   }
+  const mergeable = keys.filter(k => k !== "You");
+  const mergeToggleBtn = $("btn-merge-speakers");
+  const mergeBar = $("speaker-merge-bar");
+  if (mergeToggleBtn) {
+    mergeToggleBtn.classList.toggle("hidden", mergeable.length < 2);
+    if (mergeable.length < 2 && mergeBar) mergeBar.classList.add("hidden");
+  }
+  if (mergeBar && mergeable.length >= 2) {
+    const srcSel = $("merge-source");
+    const tgtSel = $("merge-target");
+    if (srcSel && tgtSel) {
+      srcSel.innerHTML = "";
+      tgtSel.innerHTML = "";
+      for (const k of mergeable) {
+        const o1 = document.createElement("option");
+        o1.value = k;
+        o1.textContent = speakerName(k);
+        srcSel.appendChild(o1);
+        const o2 = document.createElement("option");
+        o2.value = k;
+        o2.textContent = speakerName(k);
+        tgtSel.appendChild(o2);
+      }
+      if (mergeable.length >= 2) {
+        srcSel.value = mergeable[mergeable.length - 1];
+        tgtSel.value = mergeable[0];
+      }
+    }
+  }
   list.innerHTML = "";
   for (const label of keys) {
     const row = document.createElement("div");
@@ -215,6 +259,46 @@ function renderSpeakers() {
     };
     row.appendChild(chip);
     row.appendChild(input);
+
+    if (label !== "You" && mergeable.length >= 2) {
+      const mergeBtn = document.createElement("button");
+      mergeBtn.className = "speaker-merge-btn";
+      mergeBtn.title = `Merge ${label} into another speaker`;
+      mergeBtn.textContent = "⇄";
+      mergeBtn.onclick = () => {
+        if (row.querySelector(".speaker-merge-select")) {
+          row.querySelector(".speaker-merge-select").remove();
+          return;
+        }
+        const sel = document.createElement("select");
+        sel.className = "speaker-merge-select";
+        const ph = document.createElement("option");
+        ph.value = "";
+        ph.textContent = "merge →";
+        sel.appendChild(ph);
+        for (const target of mergeable) {
+          if (target === label) continue;
+          const opt = document.createElement("option");
+          opt.value = target;
+          opt.textContent = speakerName(target);
+          sel.appendChild(opt);
+        }
+        sel.onchange = async () => {
+          const target = sel.value;
+          if (!target) return;
+          const res = await fetch(
+            "/api/speakers/merge?source=" + encodeURIComponent(label) +
+            "&target=" + encodeURIComponent(target),
+            { method: "POST" }
+          );
+          if (!res.ok) toast("Merge failed", "error");
+        };
+        row.appendChild(sel);
+        sel.focus();
+      };
+      row.appendChild(mergeBtn);
+    }
+
     list.appendChild(row);
   }
 }
@@ -372,24 +456,322 @@ function fillDeviceSelect(id, devices) {
 }
 
 // ---------------------------------------------------------------- actions
+const TARGET_SAMPLE_RATE = 16000;
+const BLOCK_SAMPLES = 1600; // 100 ms at 16 kHz
+
+function setLoopbackModeLabel(mode, detail) {
+  const el = $("loopback-mode-label");
+  if (!el) return;
+  if (mode === "app" && detail) {
+    el.textContent = "— " + detail;
+    return;
+  }
+  const labels = { system: "— system", tab: "— browser tab", app: "— app" };
+  el.textContent = labels[mode] || "— system";
+}
+
+async function loadAudioSessions() {
+  const sel = $("app-session-select");
+  const card = $("picker-card-app");
+  const badge = $("app-support-badge");
+  const desc = $("app-picker-desc");
+  const row = $("picker-app-row");
+  if (!sel || !card) return false;
+
+  try {
+    const res = await fetch("/api/audio-sessions");
+    const data = await res.json();
+    if (!data.supported) {
+      card.classList.add("disabled");
+      card.dataset.unsupported = "true";
+      badge.textContent = "Needs Win 10 20348+";
+      badge.classList.add("warn");
+      desc.textContent = "Not supported on this Windows build — Entire System audio will be used instead.";
+      row.classList.add("hidden");
+      return false;
+    }
+
+    card.classList.remove("disabled");
+    delete card.dataset.unsupported;
+    badge.textContent = "Per-App";
+    badge.classList.remove("warn");
+    desc.textContent = "Capture audio from a single desktop app (Zoom, Discord, Teams, etc.) without virtual cables";
+    row.classList.remove("hidden");
+
+    const prev = sel.value;
+    sel.innerHTML = "";
+    const sessions = data.sessions || [];
+    if (!sessions.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No active audio apps found (play audio first)";
+      sel.appendChild(opt);
+      return true;
+    }
+    for (const s of sessions) {
+      const opt = document.createElement("option");
+      opt.value = String(s.pid);
+      opt.dataset.name = s.name;
+      const dot = s.active ? "● " : "";
+      const title = s.title ? ` — ${s.title.slice(0, 28)}` : "";
+      opt.textContent = `${dot}${s.name}${title}`;
+      sel.appendChild(opt);
+    }
+    if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function openAudioPicker() {
+  return new Promise((resolve) => {
+    const modal = $("audio-picker-modal");
+    const cards = Array.from(modal.querySelectorAll(".picker-card"));
+    const radios = Array.from(modal.querySelectorAll('input[name="audio-source-mode"]'));
+    const appSelect = $("app-session-select");
+    const refreshBtn = $("btn-refresh-apps");
+
+    const syncSelection = (mode) => {
+      for (const c of cards) c.classList.toggle("selected", c.dataset.mode === mode);
+      for (const r of radios) r.checked = (r.value === mode);
+    };
+    syncSelection(state.loopbackMode || "system");
+
+    loadAudioSessions().then((supported) => {
+      if (!supported && state.loopbackMode === "app") {
+        syncSelection("system");
+      }
+    });
+
+    const cleanup = (result) => {
+      modal.classList.add("hidden");
+      modal.removeEventListener("click", onBackdrop);
+      document.removeEventListener("keydown", onKey);
+      $("picker-cancel").onclick = null;
+      $("picker-close").onclick = null;
+      $("picker-confirm").onclick = null;
+      if (refreshBtn) refreshBtn.onclick = null;
+      for (const c of cards) c.onclick = null;
+      resolve(result);
+    };
+
+    const onBackdrop = (e) => { if (e.target === modal) cleanup(null); };
+    const onKey = (e) => { if (e.key === "Escape") cleanup(null); };
+
+    for (const c of cards) {
+      c.onclick = (e) => {
+        if (c.dataset.unsupported === "true") {
+          toast("Per-app capture requires Windows 10 20348+ / Windows 11; using Entire System", "info");
+          syncSelection("system");
+          return;
+        }
+        syncSelection(c.dataset.mode);
+      };
+    }
+    if (appSelect) {
+      appSelect.onclick = (e) => { e.stopPropagation(); syncSelection("app"); };
+      appSelect.onchange = () => syncSelection("app");
+    }
+    if (refreshBtn) {
+      refreshBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        loadAudioSessions();
+      };
+    }
+
+    $("picker-cancel").onclick = () => cleanup(null);
+    $("picker-close").onclick = () => cleanup(null);
+    $("picker-confirm").onclick = () => {
+      const checked = radios.find(r => r.checked);
+      const mode = checked ? checked.value : "system";
+      if (mode === "app") {
+        const card = $("picker-card-app");
+        if (card?.dataset.unsupported === "true") {
+          cleanup({ mode: "system" });
+          return;
+        }
+        const pid = appSelect?.value ? parseInt(appSelect.value, 10) : null;
+        if (!pid) {
+          toast("Select an app playing audio (or click ↻ to refresh)", "error");
+          return;
+        }
+        const procName = appSelect.selectedOptions[0]?.dataset.name || "App";
+        cleanup({ mode: "app", pid, procName });
+        return;
+      }
+      cleanup({ mode });
+    };
+
+    modal.addEventListener("click", onBackdrop);
+    document.addEventListener("keydown", onKey);
+    modal.classList.remove("hidden");
+  });
+}
+
+function downsampleLinear(input, inRate, outRate) {
+  if (inRate === outRate) return input;
+  const ratio = inRate / outRate;
+  const outLen = Math.floor(input.length / ratio);
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const a = input[idx] || 0;
+    const b = input[Math.min(idx + 1, input.length - 1)] || 0;
+    out[i] = a + (b - a) * frac;
+  }
+  return out;
+}
+
+function stopBrowserAudio() {
+  const ba = state.browserAudio;
+  if (!ba) return;
+  state.browserAudio = null;
+  try { ba.proc?.disconnect(); } catch (_) {}
+  try { ba.source?.disconnect(); } catch (_) {}
+  try { ba.ctx?.close(); } catch (_) {}
+  try { ba.stream?.getTracks().forEach(t => t.stop()); } catch (_) {}
+  try { ba.ws?.close(); } catch (_) {}
+}
+
+async function startBrowserAudio(mode) {
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    throw new Error("Browser tab/window audio capture is not supported here");
+  }
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: { displaySurface: mode === "tab" ? "browser" : "window" },
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    },
+    preferCurrentTab: false,
+  });
+
+  // Audio-only: immediately stop video tracks so no screen video is captured.
+  for (const vt of stream.getVideoTracks()) {
+    vt.stop();
+    stream.removeTrack(vt);
+  }
+
+  const audioTracks = stream.getAudioTracks();
+  if (!audioTracks.length) {
+    stream.getTracks().forEach(t => t.stop());
+    throw new Error("No audio track shared — check 'Share audio' or use Entire System");
+  }
+
+  const surface = audioTracks[0].getSettings?.().displaySurface;
+  if (surface === "monitor") {
+    toast("Sharing Entire Screen audio (includes all open tabs/apps; use Browser Tab to isolate one tab)", "info", 6500);
+  }
+
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/ws/audio/loopback`);
+  ws.binaryType = "arraybuffer";
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = () => reject(new Error("Audio WebSocket connection failed"));
+  });
+
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state === "suspended") await ctx.resume();
+  const source = ctx.createMediaStreamSource(stream);
+  const proc = ctx.createScriptProcessor(4096, 1, 1);
+
+  let pending = new Float32Array(0);
+  proc.onaudioprocess = (ev) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const mono = ev.inputBuffer.getChannelData(0);
+    const resampled = downsampleLinear(mono, ctx.sampleRate, TARGET_SAMPLE_RATE);
+    const merged = new Float32Array(pending.length + resampled.length);
+    merged.set(pending, 0);
+    merged.set(resampled, pending.length);
+    let offset = 0;
+    while (offset + BLOCK_SAMPLES <= merged.length) {
+      const chunk = merged.slice(offset, offset + BLOCK_SAMPLES);
+      ws.send(chunk.buffer);
+      offset += BLOCK_SAMPLES;
+    }
+    pending = merged.slice(offset);
+  };
+
+  source.connect(proc);
+  proc.connect(ctx.destination);
+
+  audioTracks[0].onended = () => {
+    if (state.ui === "listening") {
+      toast("Shared audio stopped", "info");
+      stopCapture();
+    }
+  };
+
+  state.browserAudio = { stream, ctx, source, proc, ws };
+}
+
 async function startCapture() {
-  const kinds = [];
-  if ($("src-mic").checked) kinds.push("mic");
-  if ($("src-loopback").checked) kinds.push("loopback");
-  if (!kinds.length) { toast("Select at least one audio source", "error"); return; }
+  const micOn = $("src-mic").checked;
+  const loopbackOn = $("src-loopback").checked;
+  if (!micOn && !loopbackOn) { toast("Select at least one audio source", "error"); return; }
+
+  let pick = { mode: "system" };
+  if (loopbackOn) {
+    pick = await openAudioPicker();
+    if (!pick) return; // user cancelled
+    state.loopbackMode = pick.mode;
+    setLoopbackModeLabel(pick.mode, pick.procName);
+  }
 
   setUi("starting");
-  const params = new URLSearchParams({ kinds: kinds.join(",") });
+
+  const hwKinds = [];
+  const extKinds = [];
+  if (micOn) hwKinds.push("mic");
+  if (loopbackOn) {
+    if (pick.mode === "system" || pick.mode === "app") {
+      hwKinds.push("loopback");
+    } else {
+      try {
+        await startBrowserAudio(pick.mode);
+        extKinds.push("loopback");
+      } catch (e) {
+        stopBrowserAudio();
+        setUi("idle");
+        if (e.name !== "NotAllowedError") {
+          toast(e.message || "Audio capture cancelled", "error", 6000);
+        } else {
+          toast("Audio share cancelled", "info");
+        }
+        return;
+      }
+    }
+  }
+
+  const params = new URLSearchParams({ kinds: hwKinds.join(",") });
+  if (extKinds.length) params.set("external_channels", extKinds.join(","));
   if ($("mic-device").value) params.set("mic_device", $("mic-device").value);
-  if ($("loopback-device").value) params.set("loopback_device", $("loopback-device").value);
+  if (pick.mode === "system" && $("loopback-device").value) {
+    params.set("loopback_device", $("loopback-device").value);
+  }
+  if (pick.mode === "app" && pick.pid) {
+    params.set("loopback_pid", String(pick.pid));
+    if (pick.procName) params.set("loopback_proc_name", pick.procName);
+  }
 
   try {
     const res = await fetch("/api/start?" + params, { method: "POST" });
     const data = await res.json();
     if (!res.ok || data.error) {
+      stopBrowserAudio();
       setUi("idle");
       toast("Start failed: " + (data.detail || data.error || res.status), "error", 7000);
       return;
+    }
+    if (data.fallback) {
+      toast(data.fallback, "info", 7000);
+      setLoopbackModeLabel("system");
     }
     // errors per channel are reported even when overall start succeeds
     for (const [kind, err] of Object.entries(data.errors || {})) {
@@ -397,6 +779,7 @@ async function startCapture() {
       setSourceState(kind, "error");
     }
     if (!data.started?.length && !data.already) {
+      stopBrowserAudio();
       setUi("idle");
       toast("No audio source could be started — see errors above", "error", 7000);
       return;
@@ -406,15 +789,19 @@ async function startCapture() {
       waveIdle(kind, false);
     }
     setUi("listening");
+    state.latencySamples = [];
+    $("pill-latency")?.classList.add("hidden");
     startDurationTimer();
     toast("Listening — speak or play meeting audio", "success");
   } catch (e) {
+    stopBrowserAudio();
     setUi("idle");
     toast("Start failed: " + e.message, "error", 7000);
   }
 }
 
 async function stopCapture() {
+  stopBrowserAudio();
   await fetch("/api/stop", { method: "POST" });
   setUi("idle");
   stopDurationTimer();
@@ -444,7 +831,8 @@ function connectWs() {
       } else {
         setUi(st.models_ready ? "idle" : "loading");
       }
-      if (st.models_ready) setModelStatus((st.config && st.config.model_size) || "ready", true);
+      if (st.config) syncModelSelect(st.config.model_size, st.config.compute_type);
+      if (st.models_ready) setModelStatus("ready", true);
     });
   };
 
@@ -481,14 +869,17 @@ function handleEvent(ev) {
       break;
 
     case "model_status":
+      if (ev.model_size) syncModelSelect(ev.model_size, ev.compute_type);
       if (ev.ready) {
         state.modelsReady = true;
         setModelStatus("ready", true);
         if (state.ui === "loading") setUi("idle");
       } else if (ev.error) {
+        state.modelsReady = false;
         setModelStatus("load failed", false);
         toast("Model load failed: " + ev.message, "error", 8000);
       } else {
+        state.modelsReady = false;
         setModelStatus(ev.message, false);
       }
       break;
@@ -532,6 +923,20 @@ function handleEvent(ev) {
       toast("Speakers cleared - new voices enroll fresh", "success");
       break;
 
+    case "speakers_merged":
+      document.querySelectorAll(".seg .speaker").forEach((el) => {
+        if (el.dataset.raw === ev.source) {
+          el.dataset.raw = ev.target;
+          el.textContent = speakerName(ev.target);
+          el.className = "speaker " + speakerClass(ev.target);
+        }
+      });
+      delete state.speakers[ev.source];
+      state.speakerOrder = state.speakerOrder.filter(s => s !== ev.source);
+      renderSpeakers();
+      toast(`Merged ${ev.source} → ${speakerName(ev.target)}`, "success");
+      break;
+
 
   }
 }
@@ -554,6 +959,62 @@ window.addEventListener("DOMContentLoaded", () => {
     const res = await fetch("/api/speakers/reset", { method: "POST" });
     if (!res.ok) toast("Reset failed", "error");
     // success feedback arrives via the speakers_reset broadcast
+  };
+
+  $("model-select").onchange = async (e) => {
+    const [modelSize, computeType] = e.target.value.split("|");
+    state.modelsReady = false;
+    setUi("loading");
+    setModelStatus(`loading ${modelSize}…`, false);
+    try {
+      const res = await fetch(
+        "/api/model?model_size=" + encodeURIComponent(modelSize) +
+        "&compute_type=" + encodeURIComponent(computeType),
+        { method: "POST" }
+      );
+      if (!res.ok) toast("Model switch failed", "error");
+    } catch (err) {
+      toast("Model switch failed: " + err.message, "error");
+    }
+  };
+
+  $("btn-restart-server").onclick = async () => {
+    const btn = $("btn-restart-server");
+    btn.disabled = true;
+    stopBrowserAudio();
+    stopDurationTimer();
+    for (const ch of ["mic", "loopback"]) { waveIdle(ch, true); setSourceState(ch, "off"); }
+    state.modelsReady = false;
+    setUi("loading");
+    setModelStatus("restarting backend…", false);
+    toast("Restarting backend processes…", "info");
+    try {
+      await fetch("/api/restart", { method: "POST" });
+    } catch (_) {
+      // Expected if uvicorn closes the connection during restart; WS auto-reconnects
+    } finally {
+      setTimeout(() => { btn.disabled = false; }, 3000);
+    }
+  };
+
+  $("btn-merge-speakers").onclick = () => {
+    $("speaker-merge-bar")?.classList.toggle("hidden");
+  };
+
+  $("btn-do-merge").onclick = async () => {
+    const source = $("merge-source")?.value;
+    const target = $("merge-target")?.value;
+    if (!source || !target || source === target) {
+      toast("Choose two different speakers to merge", "error");
+      return;
+    }
+    const res = await fetch(
+      "/api/speakers/merge?source=" + encodeURIComponent(source) +
+      "&target=" + encodeURIComponent(target),
+      { method: "POST" }
+    );
+    if (!res.ok) toast("Merge failed", "error");
+    else $("speaker-merge-bar")?.classList.add("hidden");
   };
 
   $("btn-clear").onclick = () => {

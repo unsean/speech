@@ -72,8 +72,44 @@ class Pipeline:
             self.worker = InferenceWorker(
                 self.asr, self.embedder, self._on_worker_result,
                 language=self.cfg.asr.language,
+                diarization_cfg=self.cfg.diarization,
             )
             self.worker.start()
+
+    def reload_asr(self, model_size: str, compute_type: str = "float16", progress=None) -> None:
+        """Swap the Whisper model in-place without reloading the speaker embedder."""
+        import gc
+        import torch
+
+        progress = progress or (lambda msg: None)
+        if self.running:
+            self.stop()
+        if self.worker is not None:
+            self.worker.stop()
+            self.worker.join(timeout=3.0)
+            self.worker = None
+
+        self.asr = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        self.cfg.asr.model_size = model_size
+        self.cfg.asr.compute_type = compute_type
+        progress(f"loading {model_size} ({compute_type})…")
+        self.asr = ASREngine(
+            model_size=model_size,
+            device=self.cfg.asr.device,
+            compute_type=compute_type,
+            beam_size=self.cfg.asr.beam_size,
+        )
+        self.worker = InferenceWorker(
+            self.asr, self.embedder, self._on_worker_result,
+            language=self.cfg.asr.language,
+            diarization_cfg=self.cfg.diarization,
+        )
+        self.worker.start()
+        progress(f"{model_size} ready in {self.asr.load_seconds:.1f}s")
 
     def reset_speakers(self) -> int:
         """Mid-session speaker reset: forget all voice centroids so noise-
@@ -82,17 +118,39 @@ class Pipeline:
         self._broadcast({"type": "speakers_reset", "next": n})
         return n
 
-    def start(self, kinds: list[str], device_overrides: dict | None = None) -> dict:
+    def merge_speakers(self, source_label: str, target_label: str) -> dict:
+        """Merge source_label into target_label across centroids and history."""
+        merged_centroid = self.clusterer.merge(source_label, target_label)
+        target_display = self.session.merge_speakers(source_label, target_label)
+        self._broadcast({
+            "type": "speakers_merged",
+            "source": source_label,
+            "target": target_label,
+            "target_display": target_display,
+        })
+        return {
+            "source": source_label,
+            "target": target_label,
+            "target_display": target_display,
+            "merged_centroid": merged_centroid,
+        }
+
+    def start(self, kinds: list[str], device_overrides: dict | None = None,
+              external_channels: list[str] | None = None) -> dict:
         if not self.asr:
             raise RuntimeError("call load_models() first")
         self.session.start()
         self.clusterer.reset()
         self.channels = {}
 
+        external = set(external_channels or [])
+        all_channels = list(dict.fromkeys([*kinds, *external]))
+        hw_kinds = [k for k in kinds if k not in external]
+
         def make_cb(kind):
             return lambda pcm, wc: self._feed(kind, pcm, wc)
 
-        for kind in kinds:
+        for kind in all_channels:
             self.channels[kind] = {
                 "vad": VADSegmenter(
                     threshold=self.cfg.vad.threshold,
@@ -105,16 +163,29 @@ class Pipeline:
                     emit=self._on_transcript_event,
                     enqueue_job=self.worker.submit,
                     extract_embeddings=(kind != "mic"),
+                    can_enqueue_progressive=lambda: self.worker.queue_depth == 0,
                 ),
             }
 
-        result = self.capture.start(kinds, make_cb, self.cfg.capture.block_ms,
-                                    device_overrides=device_overrides)
+        if hw_kinds:
+            result = self.capture.start(hw_kinds, make_cb, self.cfg.capture.block_ms,
+                                        device_overrides=device_overrides)
+        else:
+            result = {"started": [], "errors": {}, "devices": {}}
+
+        started = list(dict.fromkeys([*result.get("started", []), *external]))
+        result["started"] = started
         self.running = True
         self._broadcast({"type": "state", "state": "listening",
-                         "channels": result.get("started", []),
+                         "channels": started,
                          "errors": result.get("errors", {})})
         return result
+
+    def feed_external(self, kind: str, pcm, wallclock: float | None = None) -> None:
+        """Feed 16 kHz mono float32 PCM from an external source (e.g. browser WebSocket)."""
+        if not self.running:
+            return
+        self._feed(kind, pcm, wallclock if wallclock is not None else time.time())
 
     def stop(self) -> None:
         self.capture.stop_all()

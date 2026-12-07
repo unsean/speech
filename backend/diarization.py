@@ -257,6 +257,24 @@ class OnlineSpeakerClusterer:
             return best_label, best_sim
         return (fallback_label or best_label or "UNKNOWN"), best_sim
 
+    def merge(self, source_label: str, target_label: str) -> bool:
+        """Merge source_label's centroid into target_label so future utterances
+        from either voice cluster together. Returns True if centroids merged."""
+        if not source_label or not target_label or source_label == target_label:
+            return False
+        with self._lock:
+            src = self.speakers.get(source_label)
+            tgt = self.speakers.get(target_label)
+            if src is None or tgt is None:
+                return False
+            merged = src["centroid"] * src["count"] + tgt["centroid"] * tgt["count"]
+            norm = float(np.linalg.norm(merged))
+            if norm > 0:
+                tgt["centroid"] = merged / norm
+            tgt["count"] += src["count"]
+            del self.speakers[source_label]
+            return True
+
     def reset(self, restart_numbering: bool = True) -> None:
         """Clear all speaker knowledge. Numbering restarts only for a new
         capture session; a mid-session reset keeps counting so new speakers

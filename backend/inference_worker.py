@@ -12,20 +12,38 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 
 from .streaming_asr import ASRJob
 
 
 class InferenceWorker(threading.Thread):
-    def __init__(self, asr_engine, embedder, on_result, language: str | None = None):
+    def __init__(self, asr_engine, embedder, on_result, language: str | None = None,
+                 diarization_cfg=None):
         super().__init__(daemon=True, name="inference-worker")
         self.asr = asr_engine
         self.embedder = embedder
         self.on_result = on_result      # callback(job, result)
         self.language = language        # None -> auto-detect (bilingual)
+        self.speaker_change_enabled = (
+            getattr(diarization_cfg, "speaker_change_enabled", True)
+            if diarization_cfg is not None else True
+        )
+        self.speaker_change_min_seconds = (
+            getattr(diarization_cfg, "speaker_change_min_seconds", 6.0)
+            if diarization_cfg is not None else 6.0
+        )
+        self.speaker_change_verify_passes = (
+            getattr(diarization_cfg, "speaker_change_verify_passes", 2)
+            if diarization_cfg is not None else 2
+        )
         self.jobs: queue.Queue = queue.Queue()
         self._stop_event = threading.Event()
         self.jobs_processed = 0
+
+    @property
+    def queue_depth(self) -> int:
+        return self.jobs.qsize()
 
     def submit(self, job: ASRJob) -> None:
         self.jobs.put(job)
@@ -50,7 +68,9 @@ class InferenceWorker(threading.Thread):
                                      merge_short_subsegments)
 
         dur = len(audio) / 16000.0
-        if dur < self.ANALYSIS_MIN_SECONDS or self.embedder is None:
+        if (not self.speaker_change_enabled
+                or dur < self.speaker_change_min_seconds
+                or self.embedder is None):
             return None
         win_offsets = sliding_windows(len(audio))
         windows = [audio[s:e] for s, e in win_offsets]
@@ -103,7 +123,7 @@ class InferenceWorker(threading.Thread):
         # embeddings that can fake a change even for one continuous voice -
         # but long exact-slice embeddings average content out, so same-voice
         # sides score high and the false boundary is dropped.
-        for _ in range(4):  # verification passes; normally resolves in one
+        for _ in range(self.speaker_change_verify_passes):
             times = [(0.0, boundaries[0])]
             for i in range(1, len(boundaries)):
                 times.append((boundaries[i - 1], boundaries[i]))
@@ -185,17 +205,31 @@ class InferenceWorker(threading.Thread):
                 if job.cancelled:
                     self.on_result(job, None)
                     continue
-                result = self.asr.transcribe(job.audio, language=self.language,
-                                             initial_prompt=job.prompt,
-                                             beam_size=job.beam_size)
-                if job.extract_embedding and self.embedder is not None:
+                # Drop stale progressive partials if newer work is already queued
+                if job.kind == "progressive" and self.jobs.qsize() > 0:
+                    job.cancelled = True
+                    self.on_result(job, None)
+                    continue
+
+                queue_lag = time.time() - job.enqueued_wallclock
+                under_backlog = self.jobs.qsize() >= 2 or queue_lag > 5.0
+                severe_backlog = self.jobs.qsize() >= 3 or queue_lag > 12.0
+
+                result = self.asr.transcribe(
+                    job.audio,
+                    language=self.language,
+                    initial_prompt=job.prompt,
+                    beam_size=(1 if severe_backlog else job.beam_size),
+                    word_timestamps=(False if under_backlog else job.word_timestamps),
+                )
+                if job.extract_embedding and self.embedder is not None and not severe_backlog:
                     result.embedding = self.embedder.embed(job.audio)
-                    # speaker-change analysis for long utterances: one VAD
-                    # segment can contain several speakers when turns change
-                    # without a silence gap. All GPU work stays on this
-                    # thread - sliding windows and exact subsegment slices
-                    # are each extracted as one batched forward pass.
-                    result.subsegments = self._analyze_speaker_changes(job.audio)
+                    # speaker-change analysis for long utterances: skip under
+                    # backlog so the worker catches up to live audio first.
+                    result.subsegments = (
+                        None if under_backlog
+                        else self._analyze_speaker_changes(job.audio)
+                    )
                 else:
                     result.embedding = None
                     result.subsegments = None

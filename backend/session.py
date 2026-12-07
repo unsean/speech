@@ -42,6 +42,20 @@ class Session:
             else:
                 self.speaker_names.pop(label, None)
 
+    def merge_speakers(self, source_label: str, target_label: str) -> str:
+        """Reassign all transcript segments from source_label to target_label."""
+        with self.lock:
+            target_display = self.speaker_names.get(target_label, target_label)
+            for seg in self.segments:
+                if seg.get("speaker_label") == source_label:
+                    seg["speaker_label"] = target_label
+                    seg["speaker_display"] = target_display
+            for ch, spk in list(self.last_speaker_by_channel.items()):
+                if spk == source_label:
+                    self.last_speaker_by_channel[ch] = target_label
+            self.speaker_names.pop(source_label, None)
+            return target_display
+
     def remember_speaker(self, channel: str, label: str) -> None:
         with self.lock:
             self.last_speaker_by_channel[channel] = label
