@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Meeting Transcription — Real-Time Bilingual ASR</title>
-  <link rel="stylesheet" href="/static/style.css?v=4">
+  <link rel="stylesheet" href="/static/style.css?v=5">
 </head>
 <body>
   <header>
@@ -20,11 +20,12 @@
       <div class="pill" id="pill-model" title="Select Whisper ASR model">
         <span class="pill-icon">⬡</span>
         <select id="model-select" class="pill-select" disabled>
-          <option value="tiny|float16">tiny</option>
-          <option value="base|float16">base</option>
-          <option value="small|float16" selected>small (fast)</option>
-          <option value="medium|float16">medium (balanced)</option>
-          <option value="large-v3-turbo|int8_float16">large-v3-turbo (int8)</option>
+          <option value="tiny|int8_float16">tiny (int8)</option>
+          <option value="base|int8_float16">base (int8)</option>
+          <option value="small|int8_float16">small (int8 · fastest)</option>
+          <option value="small|float16">small (fp16)</option>
+          <option value="medium|int8_float16">medium (int8)</option>
+          <option value="large-v3-turbo|int8_float16" selected>large-v3-turbo (int8)</option>
           <option value="large-v3-turbo|float16">large-v3-turbo (fp16)</option>
         </select>
         <span id="model-text">loading models…</span>
@@ -80,6 +81,20 @@
         </div>
 
         <p class="source-hint muted">Bars move = audio is being captured. If flat while speaking, check the selected device.</p>
+      </section>
+
+      <!-- hardware acceleration -->
+      <section class="card hw-card">
+        <div class="hw-head">
+          <h2>Hardware</h2>
+          <span class="hw-badge switching" id="hw-status-badge">Checking…</span>
+        </div>
+        <label class="source-toggle hw-toggle" for="toggle-gpu">
+          <input type="checkbox" id="toggle-gpu" checked disabled>
+          <span class="switch" aria-hidden="true"></span>
+          <span><b>Hardware Acceleration</b> <span class="muted">(GPU)</span></span>
+        </label>
+        <p class="hw-detail muted" id="hw-device-detail">Probing CUDA execution provider…</p>
       </section>
 
       <!-- speakers -->
@@ -179,6 +194,6 @@
 
   <div id="toast-wrap"></div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

@@ -13,7 +13,7 @@ import json
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -48,8 +48,16 @@ class TranscriptServer:
                 try:
                     self.pipeline.load_models(progress=progress)
                     self.models_ready = True
-                    self._on_pipeline_event({"type": "model_status",
-                                             "message": "models ready", "ready": True})
+                    hw = self.pipeline.hardware_status()
+                    self._on_pipeline_event({"type": "hardware_status", "hardware": hw})
+                    self._on_pipeline_event({
+                        "type": "model_status",
+                        "message": "models ready",
+                        "ready": True,
+                        "model_size": self.cfg.asr.model_size,
+                        "compute_type": self.cfg.asr.compute_type,
+                        "hardware": hw,
+                    })
                 except Exception as exc:
                     import traceback
                     traceback.print_exc()
@@ -116,6 +124,7 @@ class TranscriptServer:
                 "models_ready": self.models_ready,
                 "capture": self.pipeline.capture.status(),
                 "latency": self.pipeline.session.latency_summary(),
+                "hardware": self.pipeline.hardware_status(),
                 "config": f"{self.cfg.asr.model_size} · lang: {self.cfg.asr.language or 'auto'}",
             }, default=str))
             try:
@@ -149,9 +158,11 @@ class TranscriptServer:
                 "running": self.pipeline.running,
                 "capture": self.pipeline.capture.status(),
                 "latency": self.pipeline.session.latency_summary(),
+                "hardware": self.pipeline.hardware_status(),
                 "config": {
                     "model_size": self.cfg.asr.model_size,
                     "compute_type": self.cfg.asr.compute_type,
+                    "device": self.cfg.asr.device,
                     "language": self.cfg.asr.language or "auto",
                     "beam_size": self.cfg.asr.beam_size,
                 },
@@ -197,14 +208,84 @@ class TranscriptServer:
             except Exception as exc:
                 return {"supported": False, "build": 0, "sessions": [], "error": str(exc)}
 
+        @app.get("/api/hardware")
+        async def get_hardware():
+            return {"ok": True, "hardware": self.pipeline.hardware_status()}
+
+        @app.post("/api/hardware")
+        async def set_hardware(use_gpu: bool | None = None, payload: dict | None = Body(default=None)):
+            if use_gpu is None and isinstance(payload, dict) and "use_gpu" in payload:
+                use_gpu = bool(payload["use_gpu"])
+            if use_gpu is None:
+                return JSONResponse({"error": "missing use_gpu boolean"}, status_code=400)
+
+            if self.pipeline.running:
+                await asyncio.to_thread(self.pipeline.stop)
+            self.models_ready = False
+            self.models_error = None
+
+            target_label = "GPU (CUDA)" if use_gpu else "CPU"
+            await self.broadcast({
+                "type": "hardware_status",
+                "switching": True,
+                "message": f"Switching to {target_label}…",
+                "hardware": self.pipeline.hardware_status(),
+            })
+            await self.broadcast({
+                "type": "model_status",
+                "message": f"switching to {target_label}…",
+                "ready": False,
+            })
+
+            def do_switch():
+                def progress(m):
+                    self._on_pipeline_event({
+                        "type": "model_status", "message": m, "ready": False,
+                    })
+                try:
+                    hw = self.pipeline.switch_hardware(bool(use_gpu), progress=progress)
+                    self.models_ready = True
+                    self._on_pipeline_event({
+                        "type": "hardware_status",
+                        "switching": False,
+                        "hardware": hw,
+                    })
+                    self._on_pipeline_event({
+                        "type": "model_status",
+                        "message": "models ready",
+                        "ready": True,
+                        "model_size": self.cfg.asr.model_size,
+                        "compute_type": self.cfg.asr.compute_type,
+                        "hardware": hw,
+                    })
+                except Exception as exc:
+                    import traceback
+                    traceback.print_exc()
+                    self.models_error = f"{type(exc).__name__}: {exc}"
+                    self._on_pipeline_event({
+                        "type": "hardware_status",
+                        "switching": False,
+                        "error": self.models_error,
+                        "hardware": self.pipeline.hardware_status(),
+                    })
+                    self._on_pipeline_event({
+                        "type": "model_status",
+                        "message": self.models_error,
+                        "ready": False,
+                        "error": True,
+                    })
+
+            asyncio.create_task(asyncio.to_thread(do_switch))
+            return {"ok": True, "switching": True, "requested_gpu": bool(use_gpu)}
+
         @app.post("/api/model")
-        async def switch_model(model_size: str, compute_type: str = "float16"):
+        async def switch_model(model_size: str, compute_type: str = "int8_float16"):
             allowed_models = ("tiny", "base", "small", "medium", "large-v3-turbo")
             allowed_compute = ("float16", "int8_float16", "int8", "float32")
             if model_size not in allowed_models or compute_type not in allowed_compute:
                 return JSONResponse({"error": "invalid model_size or compute_type"}, status_code=400)
             if self.pipeline.running:
-                self.pipeline.stop()
+                await asyncio.to_thread(self.pipeline.stop)
             self.models_ready = False
             self.models_error = None
             await self.broadcast({
@@ -224,12 +305,19 @@ class TranscriptServer:
                 try:
                     self.pipeline.reload_asr(model_size, compute_type, progress=progress)
                     self.models_ready = True
+                    hw = self.pipeline.hardware_status()
+                    self._on_pipeline_event({
+                        "type": "hardware_status",
+                        "switching": False,
+                        "hardware": hw,
+                    })
                     self._on_pipeline_event({
                         "type": "model_status",
                         "message": "models ready",
                         "ready": True,
-                        "model_size": model_size,
-                        "compute_type": compute_type,
+                        "model_size": self.cfg.asr.model_size,
+                        "compute_type": self.cfg.asr.compute_type,
+                        "hardware": hw,
                     })
                 except Exception as exc:
                     import traceback

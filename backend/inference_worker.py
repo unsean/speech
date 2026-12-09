@@ -20,12 +20,13 @@ from .streaming_asr import ASRJob
 
 class InferenceWorker(threading.Thread):
     def __init__(self, asr_engine, embedder, on_result, language: str | None = None,
-                 diarization_cfg=None):
+                 diarization_cfg=None, max_queue_lag_seconds: float = 20.0):
         super().__init__(daemon=True, name="inference-worker")
         self.asr = asr_engine
         self.embedder = embedder
         self.on_result = on_result      # callback(job, result)
         self.language = language        # None -> auto-detect (bilingual)
+        self.max_queue_lag_seconds = max_queue_lag_seconds
         self.speaker_change_enabled = (
             getattr(diarization_cfg, "speaker_change_enabled", True)
             if diarization_cfg is not None else True
@@ -38,7 +39,6 @@ class InferenceWorker(threading.Thread):
             getattr(diarization_cfg, "speaker_change_verify_passes", 2)
             if diarization_cfg is not None else 2
         )
-        self.jobs: queue.Queue = queue.Queue()
         # priority queue: finals (prio 0) jump ahead of queued progressive
         # passes (prio 1). A progressive draft is throwaway work - letting it
         # delay the authoritative final transcript directly inflated the
@@ -49,6 +49,7 @@ class InferenceWorker(threading.Thread):
         self._seq = itertools.count()
         self._stop_event = threading.Event()
         self.jobs_processed = 0
+        self.jobs_dropped_stale = 0
 
     @property
     def queue_depth(self) -> int:
@@ -247,6 +248,18 @@ class InferenceWorker(threading.Thread):
                     continue
 
                 queue_lag = time.time() - job.enqueued_wallclock
+                # Hard stale-backlog drop: if inference fell far behind live
+                # audio (e.g. CPU mode with a large model) and newer jobs are
+                # waiting, drop stale queued finals rather than compounding lag.
+                if (job.kind == "final"
+                        and self.jobs.qsize() > 0
+                        and queue_lag > self.max_queue_lag_seconds):
+                    self.jobs_dropped_stale += 1
+                    print(f"[worker] dropped stale final (lag={queue_lag:.1f}s, "
+                          f"q={self.jobs.qsize()})", flush=True)
+                    self.on_result(job, None)
+                    continue
+
                 under_backlog = self.jobs.qsize() >= 2 or queue_lag > 5.0
                 severe_backlog = self.jobs.qsize() >= 3 or queue_lag > 12.0
 
@@ -258,25 +271,14 @@ class InferenceWorker(threading.Thread):
                     word_timestamps=(False if under_backlog else job.word_timestamps),
                 )
                 if job.extract_embedding and self.embedder is not None and not severe_backlog:
-                    result.embedding = self.embedder.embed(job.audio)
+                    result.embedding = self.embedder.embed(
+                        self._voiced_region(job.audio))
                     # speaker-change analysis for long utterances: skip under
                     # backlog so the worker catches up to live audio first.
                     result.subsegments = (
                         None if under_backlog
                         else self._analyze_speaker_changes(job.audio)
                     )
-                result = self.asr.transcribe(job.audio, language=self.language,
-                                             initial_prompt=job.prompt,
-                                             beam_size=job.beam_size)
-                if job.extract_embedding and self.embedder is not None:
-                    result.embedding = self.embedder.embed(
-                        self._voiced_region(job.audio))
-                    # speaker-change analysis for long utterances: one VAD
-                    # segment can contain several speakers when turns change
-                    # without a silence gap. All GPU work stays on this
-                    # thread - sliding windows and exact subsegment slices
-                    # are each extracted as one batched forward pass.
-                    result.subsegments = self._analyze_speaker_changes(job.audio)
                 else:
                     result.embedding = None
                     result.subsegments = None

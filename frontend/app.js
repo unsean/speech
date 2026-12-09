@@ -23,6 +23,8 @@ const state = {
   activePartials: {},     // channel+utterance -> element being updated
   loopbackMode: "system", // system | tab | window
   browserAudio: null,     // { stream, ctx, proc, ws } when using browser picker
+  hardware: null,         // latest /api/hardware snapshot
+  hwSwitching: false,
 };
 
 const WAVE_BARS = 48;
@@ -96,9 +98,57 @@ function setModelStatus(text, ok) {
 function syncModelSelect(modelSize, computeType) {
   const sel = $("model-select");
   if (!sel || !modelSize) return;
-  const val = `${modelSize}|${computeType || "float16"}`;
-  if (Array.from(sel.options).some(o => o.value === val)) {
+  const val = `${modelSize}|${computeType || "int8_float16"}`;
+  const opts = Array.from(sel.options);
+  if (opts.some(o => o.value === val)) {
     sel.value = val;
+    return;
+  }
+  // On CPU mode compute_type is 'int8'; match the model_size entry cleanly
+  const byModel = opts.find(o => o.value.startsWith(modelSize + "|"));
+  if (byModel) sel.value = byModel.value;
+}
+
+function updateHardwareUi(hw, switching = false) {
+  const toggle = $("toggle-gpu");
+  const badge = $("hw-status-badge");
+  const detail = $("hw-device-detail");
+  if (!toggle || !badge || !detail) return;
+
+  state.hwSwitching = Boolean(switching);
+  if (hw) state.hardware = hw;
+  const info = state.hardware;
+
+  if (switching) {
+    badge.className = "hw-badge switching";
+    badge.textContent = "Switching…";
+    toggle.disabled = true;
+    detail.textContent = "Reloading STT & speaker models on target device…";
+    return;
+  }
+
+  if (!info) return;
+  const useGpu = info.provider === "cuda";
+  toggle.checked = useGpu;
+  toggle.disabled = !state.modelsReady || state.ui === "listening" || state.ui === "starting";
+
+  try { localStorage.setItem("asr_use_gpu", useGpu ? "1" : "0"); } catch (_) {}
+
+  if (info.fallback) {
+    badge.className = "hw-badge warn";
+    badge.textContent = "CPU Fallback";
+    detail.textContent = info.fallback_reason || "No compatible GPU detected — running on CPU (int8)";
+  } else if (useGpu) {
+    badge.className = "hw-badge gpu";
+    badge.textContent = "GPU: CUDA Active";
+    const vram = info.vram_mb ? ` (${(info.vram_mb / 1024).toFixed(1)} GB)` : "";
+    detail.textContent = `${info.gpu_name || "CUDA GPU"}${vram} · ${info.compute_type || "int8_float16"}`;
+  } else {
+    badge.className = "hw-badge cpu";
+    badge.textContent = "CPU Mode";
+    const threads = info.cpu_threads || 4;
+    detail.textContent = `${threads}-thread CPU · ${info.compute_type || "int8"}` +
+      (info.gpu_available ? " (GPU available)" : " (no CUDA GPU detected)");
   }
 }
 
@@ -141,6 +191,8 @@ function setUi(next) {
   $("src-loopback").disabled = next !== "idle" && next !== "loading";
   const modelSel = $("model-select");
   if (modelSel) modelSel.disabled = !state.modelsReady || next !== "idle";
+  const gpuToggle = $("toggle-gpu");
+  if (gpuToggle) gpuToggle.disabled = state.hwSwitching || !state.modelsReady || next !== "idle";
 }
 
 // capture state per channel: live | error | null (not capturing)
@@ -840,6 +892,7 @@ function connectWs() {
         setUi(st.models_ready ? "idle" : "loading");
       }
       if (st.config) syncModelSelect(st.config.model_size, st.config.compute_type);
+      if (st.hardware) updateHardwareUi(st.hardware, false);
       if (st.models_ready) setModelStatus("ready", true);
     });
   };
@@ -873,9 +926,25 @@ function handleEvent(ev) {
       for (const seg of ev.segments || []) {
         addFinal({ ...seg, type: "final" }, true);
       }
+      if (ev.hardware) updateHardwareUi(ev.hardware, false);
       renderSpeakers();
       break;
     }
+
+    case "hardware_status":
+      updateHardwareUi(ev.hardware, Boolean(ev.switching));
+      if (!ev.switching && ev.error) {
+        toast("Hardware switch failed: " + ev.error, "error", 7000);
+      } else if (!ev.switching && ev.hardware) {
+        if (ev.hardware.fallback) {
+          toast(ev.hardware.fallback_reason || "No compatible GPU detected — fell back to CPU", "error", 7000);
+        } else if (ev.hardware.provider === "cuda") {
+          toast(`GPU acceleration enabled (${ev.hardware.gpu_name || "CUDA"})`, "success");
+        } else {
+          toast("Switched to CPU mode (int8)", "info");
+        }
+      }
+      break;
 
     case "level":
       pushLevel(ev.channel, ev.rms);
@@ -896,6 +965,7 @@ function handleEvent(ev) {
 
     case "model_status":
       if (ev.model_size) syncModelSelect(ev.model_size, ev.compute_type);
+      if (ev.hardware) updateHardwareUi(ev.hardware, false);
       if (ev.ready) {
         state.modelsReady = true;
         setModelStatus("ready", true);
@@ -984,6 +1054,34 @@ window.addEventListener("DOMContentLoaded", () => {
     const res = await fetch("/api/speakers/reset", { method: "POST" });
     if (!res.ok) toast("Reset failed", "error");
     // success feedback arrives via the speakers_reset broadcast
+  };
+
+  $("toggle-gpu").onchange = async (e) => {
+    const wantGpu = e.target.checked;
+    if (wantGpu && state.hardware && !state.hardware.gpu_available) {
+      toast("No compatible CUDA GPU detected — staying on CPU Fallback", "error", 6500);
+      e.target.checked = false;
+      updateHardwareUi({ ...state.hardware, fallback: true, fallback_reason: "No compatible CUDA GPU detected — running on CPU (int8)" }, false);
+      return;
+    }
+    state.modelsReady = false;
+    setUi("loading");
+    updateHardwareUi(state.hardware, true);
+    setModelStatus(wantGpu ? "switching to GPU…" : "switching to CPU…", false);
+    try {
+      const res = await fetch("/api/hardware", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ use_gpu: wantGpu }),
+      });
+      if (!res.ok) {
+        toast("Hardware switch failed", "error");
+        updateHardwareUi(state.hardware, false);
+      }
+    } catch (err) {
+      toast("Hardware switch failed: " + err.message, "error");
+      updateHardwareUi(state.hardware, false);
+    }
   };
 
   $("model-select").onchange = async (e) => {

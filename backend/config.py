@@ -6,10 +6,13 @@ report can reference exact values.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
 
 # Audio is always processed at Whisper's native rate.
 SAMPLE_RATE = 16000
+PREFS_PATH = Path(__file__).resolve().parent / "user_prefs.json"
 
 
 @dataclass
@@ -20,32 +23,32 @@ class ASRConfig:
     # tiny/base are unacceptable for Indonesian (44%/37% WER); small 17.4%;
     # medium 10.9%; large-v3-turbo 10.2% at equal-or-better RTF than medium.
     # The RTX 4070 has large latency headroom, so accuracy decides.
-    model_size: str = "small"          # tiny/base/small/medium/large-v3-turbo
-    device: str = "cuda"
-    compute_type: str = "float16"      # float16 for GPU, int8 for CPU fallback
-    beam_size: int = 3                 # final pass quality
+    model_size: str = "large-v3-turbo" # tiny/base/small/medium/large-v3-turbo
+    device: str = "cuda"               # "cuda" or "cpu"
+    compute_type: str = "int8_float16" # int8_float16 for GPU (4x faster on 4GB Turing), int8 for CPU
+    beam_size: int = 2                 # final pass quality (near-greedy speed, higher accuracy)
     # progressive passes are drafts that get rewritten on the next pass
-    # anyway, so they run greedy (beam 1, ~2-3x faster) - this is one of the
-    # main finalization/update latency levers
+    # anyway, so they run greedy (beam 1) - keeps partials snappy
     progressive_beam_size: int = 1
-    language: str | None = None        # None = auto-detect per window (bilingual)
+    language: str | None = None        # None = single-pass auto-detect per window (bilingual)
     # Decoder priming for code-switching: without a bilingual prompt, Whisper
     # conditioned on Indonesian respells English words phonetically
     # ("basically" -> "basikali", WER 50% worst case). A mixed-language
     # initial prompt keeps the decoder orthographically bilingual;
     # measured mean WER on code-switched speech: 14.4% -> 9.0%.
     base_prompt: str = (
-        "Bahasa Indonesia dan English dicampur dalam satu kalimat. "
-        "Technical terms like database, machine learning, normalization "
-        "tetap dalam English."
+        "Meeting bahasa Indonesia dan English dicampur dalam satu kalimat. "
+        "Istilah seperti database, API, backend, frontend, deployment, "
+        "machine learning, latency, normalization, deadline tetap dalam English."
     )
     # Sliding-window streaming parameters:
     window_max_seconds: float = 10.0   # hard cap per transcription window
     retranscribe_interval: float = 1.4 # seconds of NEW speech before re-transcribing
     # first partial appears sooner than steady-state cadence
-    first_pass_seconds: float = 0.4
+    first_pass_seconds: float = 0.5
     force_commit_seconds: float = 10.0 # commit sub-segment if utterance runs long
     min_utterance_seconds: float = 0.4 # ignore shorter speech blips
+    max_queue_lag_seconds: float = 20.0 # drop stale finals if lag spikes beyond this
     use_vad_filter_inside_whisper: bool = False  # we do our own VAD upstream
 
 
@@ -162,3 +165,40 @@ class Config:
 
 
 DEFAULT_CONFIG = Config()
+
+
+def load_user_prefs() -> dict:
+    """Load persisted user preferences (GPU toggle, model_size, compute_type)."""
+    try:
+        if PREFS_PATH.is_file():
+            data = json.loads(PREFS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_user_prefs(updates: dict) -> dict:
+    """Merge and persist user preferences to disk."""
+    prefs = load_user_prefs()
+    prefs.update(updates)
+    try:
+        PREFS_PATH.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return prefs
+
+
+def apply_user_prefs(cfg: Config) -> Config:
+    """Apply persisted preferences onto a Config instance."""
+    prefs = load_user_prefs()
+    if "use_gpu" in prefs:
+        cfg.asr.device = "cuda" if prefs["use_gpu"] else "cpu"
+    if isinstance(prefs.get("model_size"), str) and prefs["model_size"]:
+        cfg.asr.model_size = prefs["model_size"]
+    if isinstance(prefs.get("compute_type"), str) and prefs["compute_type"]:
+        cfg.asr.compute_type = prefs["compute_type"]
+    if cfg.asr.device == "cpu" and cfg.asr.compute_type in ("float16", "int8_float16"):
+        cfg.asr.compute_type = "int8"
+    return cfg

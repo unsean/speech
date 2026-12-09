@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import time
 
-from .asr_engine import ASREngine
+from .asr_engine import ASREngine, detect_hardware, resolve_device_and_compute
 from .audio_capture import CaptureManager
-from .config import Config
+from .config import Config, save_user_prefs
 from .diarization import OnlineSpeakerClusterer, SpeakerEmbedder
 from .inference_worker import InferenceWorker
 from .session import Session
@@ -31,6 +31,10 @@ class Pipeline:
 
         self.asr: ASREngine | None = None
         self.embedder: SpeakerEmbedder | None = None
+        self._hw_info: dict = detect_hardware()
+        self._requested_gpu: bool = (cfg.asr.device == "cuda")
+        self._hw_fallback: bool = False
+        self._hw_fallback_reason: str | None = None
         self.clusterer = OnlineSpeakerClusterer(
             similarity_threshold=cfg.diarization.similarity_threshold,
             centroid_momentum=cfg.diarization.centroid_momentum,
@@ -63,9 +67,30 @@ class Pipeline:
 
     # ------------------------------------------------------------ lifecycle
 
+    def hardware_status(self) -> dict:
+        """Current hardware acceleration status for UI/API."""
+        hw = self._hw_info
+        active_device = self.asr.device if self.asr is not None else self.cfg.asr.device
+        active_compute = self.asr.compute_type if self.asr is not None else self.cfg.asr.compute_type
+        return {
+            "gpu_available": hw.get("gpu_available", False),
+            "gpu_name": hw.get("gpu_name"),
+            "vram_mb": hw.get("vram_mb"),
+            "cpu_threads": hw.get("cpu_threads", 4),
+            "provider": active_device,          # "cuda" | "cpu"
+            "use_gpu": active_device == "cuda",
+            "requested_gpu": self._requested_gpu,
+            "compute_type": active_compute,
+            "model_size": self.cfg.asr.model_size,
+            "fallback": self._hw_fallback,
+            "fallback_reason": self._hw_fallback_reason,
+        }
+
     def load_models(self, progress=None) -> None:
         progress = progress or (lambda msg: None)
+        self._hw_info = detect_hardware()
         if self.asr is None:
+            self._requested_gpu = (self.cfg.asr.device == "cuda")
             progress(f"loading Whisper {self.cfg.asr.model_size} "
                      f"({self.cfg.asr.device}/{self.cfg.asr.compute_type})...")
             self.asr = ASREngine(
@@ -74,20 +99,25 @@ class Pipeline:
                 compute_type=self.cfg.asr.compute_type,
                 beam_size=self.cfg.asr.beam_size,
             )
-            progress(f"whisper ready in {self.asr.load_seconds:.1f}s")
+            self.cfg.asr.device = self.asr.device
+            self.cfg.asr.compute_type = self.asr.compute_type
+            self._hw_fallback = self.asr.fallback
+            self._hw_fallback_reason = self.asr.fallback_reason
+            progress(f"whisper ready on {self.asr.device}/{self.asr.compute_type} in {self.asr.load_seconds:.1f}s")
         if self.cfg.diarization.enabled and self.embedder is None:
-            progress("loading ECAPA-TDNN speaker embedder...")
-            self.embedder = SpeakerEmbedder(device=self.cfg.asr.device)
+            progress(f"loading ECAPA-TDNN speaker embedder ({self.asr.device})...")
+            self.embedder = SpeakerEmbedder(device=self.asr.device)
             progress("embedder ready")
         if self.worker is None:
             self.worker = InferenceWorker(
                 self.asr, self.embedder, self._on_worker_result,
                 language=self.cfg.asr.language,
                 diarization_cfg=self.cfg.diarization,
+                max_queue_lag_seconds=self.cfg.asr.max_queue_lag_seconds,
             )
             self.worker.start()
 
-    def reload_asr(self, model_size: str, compute_type: str = "float16", progress=None) -> None:
+    def reload_asr(self, model_size: str, compute_type: str = "int8_float16", progress=None) -> None:
         """Swap the Whisper model in-place without reloading the speaker embedder."""
         import gc
         import torch
@@ -105,22 +135,113 @@ class Pipeline:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        self.cfg.asr.model_size = model_size
-        self.cfg.asr.compute_type = compute_type
-        progress(f"loading {model_size} ({compute_type})…")
+        target_device = self.cfg.asr.device
+        resolved_dev, resolved_ct, fb, fb_reason = resolve_device_and_compute(
+            target_device, compute_type
+        )
+        progress(f"loading {model_size} ({resolved_dev}/{resolved_ct})…")
         self.asr = ASREngine(
             model_size=model_size,
-            device=self.cfg.asr.device,
-            compute_type=compute_type,
+            device=resolved_dev,
+            compute_type=resolved_ct,
             beam_size=self.cfg.asr.beam_size,
         )
+        self.cfg.asr.model_size = model_size
+        self.cfg.asr.device = self.asr.device
+        self.cfg.asr.compute_type = self.asr.compute_type
+        self._hw_fallback = fb or self.asr.fallback
+        self._hw_fallback_reason = self.asr.fallback_reason or fb_reason
+        save_user_prefs({
+            "model_size": self.cfg.asr.model_size,
+            "compute_type": self.cfg.asr.compute_type,
+            "use_gpu": self.cfg.asr.device == "cuda",
+        })
         self.worker = InferenceWorker(
             self.asr, self.embedder, self._on_worker_result,
             language=self.cfg.asr.language,
             diarization_cfg=self.cfg.diarization,
+            max_queue_lag_seconds=self.cfg.asr.max_queue_lag_seconds,
         )
         self.worker.start()
-        progress(f"{model_size} ready in {self.asr.load_seconds:.1f}s")
+        progress(f"{model_size} ready on {self.asr.device}/{self.asr.compute_type} in {self.asr.load_seconds:.1f}s")
+
+    def switch_hardware(self, use_gpu: bool, progress=None) -> dict:
+        """Live-switch STT + speaker embedder between CUDA GPU and CPU."""
+        import gc
+        import torch
+
+        progress = progress or (lambda msg: None)
+        self._hw_info = detect_hardware()
+        self._requested_gpu = bool(use_gpu)
+
+        requested_device = "cuda" if use_gpu else "cpu"
+        # Pick optimal quantization for the target execution provider
+        if use_gpu:
+            requested_compute = (
+                self.cfg.asr.compute_type
+                if self.cfg.asr.compute_type in ("int8_float16", "float16", "int8")
+                else "int8_float16"
+            )
+            if requested_compute == "int8":
+                requested_compute = "int8_float16"
+        else:
+            requested_compute = "int8"
+
+        resolved_dev, resolved_ct, fb, fb_reason = resolve_device_and_compute(
+            requested_device, requested_compute
+        )
+
+        # If GPU was requested but unavailable and we're already on CPU, don't waste reload time
+        if fb and self.asr is not None and self.asr.device == "cpu":
+            self._hw_fallback = True
+            self._hw_fallback_reason = fb_reason
+            save_user_prefs({"use_gpu": False, "compute_type": self.asr.compute_type})
+            return self.hardware_status()
+
+        if self.running:
+            self.stop()
+        if self.worker is not None:
+            self.worker.stop()
+            self.worker.join(timeout=3.0)
+            self.worker = None
+
+        self.asr = None
+        self.embedder = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        progress(f"switching to {resolved_dev.upper()} ({resolved_ct})…")
+        self.asr = ASREngine(
+            model_size=self.cfg.asr.model_size,
+            device=resolved_dev,
+            compute_type=resolved_ct,
+            beam_size=self.cfg.asr.beam_size,
+        )
+        self.cfg.asr.device = self.asr.device
+        self.cfg.asr.compute_type = self.asr.compute_type
+        self._hw_fallback = fb or self.asr.fallback
+        self._hw_fallback_reason = self.asr.fallback_reason or fb_reason
+
+        if self.cfg.diarization.enabled:
+            progress(f"loading speaker embedder ({self.asr.device})…")
+            self.embedder = SpeakerEmbedder(device=self.asr.device)
+
+        self.worker = InferenceWorker(
+            self.asr, self.embedder, self._on_worker_result,
+            language=self.cfg.asr.language,
+            diarization_cfg=self.cfg.diarization,
+            max_queue_lag_seconds=self.cfg.asr.max_queue_lag_seconds,
+        )
+        self.worker.start()
+
+        save_user_prefs({
+            "use_gpu": self.cfg.asr.device == "cuda",
+            "model_size": self.cfg.asr.model_size,
+            "compute_type": self.cfg.asr.compute_type,
+        })
+        progress(f"ready on {self.asr.device.upper()} ({self.asr.compute_type})")
+        return self.hardware_status()
 
     def reset_speakers(self) -> int:
         """Mid-session speaker reset: forget all voice centroids so noise-

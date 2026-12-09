@@ -19,14 +19,16 @@ RESTART_EXIT_CODE = 42
 
 def _run_child(args) -> int:
     import uvicorn
-    from backend.config import Config
+    from backend.config import Config, apply_user_prefs
     from backend.server import TranscriptServer
 
-    cfg = Config()
+    cfg = apply_user_prefs(Config())
     if args.model:
         cfg.asr.model_size = args.model
-    cfg.asr.beam_size = args.beam
-    cfg.asr.language = args.language
+    if args.beam is not None:
+        cfg.asr.beam_size = args.beam
+    if args.language is not None:
+        cfg.asr.language = args.language
     cfg.host = args.host
     cfg.port = args.port
 
@@ -42,8 +44,9 @@ def _run_child(args) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=None,
-                    help="override config default (small)")
-    ap.add_argument("--beam", type=int, default=3)
+                    help="override config default (large-v3-turbo)")
+    ap.add_argument("--beam", type=int, default=None,
+                    help="override config default beam size (2)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--language", default=None,
