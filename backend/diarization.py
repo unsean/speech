@@ -36,10 +36,7 @@ class SpeakerEmbedder:
     """ECAPA-TDNN embedding extractor (GPU if available)."""
 
     def __init__(self, device: str = "cuda"):
-        try:
-            from speechbrain.inference.speaker import EncoderClassifier
-        except ImportError:  # older speechbrain layout
-            from speechbrain.pretrained import EncoderClassifier
+        from speechbrain.inference.speaker import EncoderClassifier
         import torch
 
         if device == "cuda" and not torch.cuda.is_available():
@@ -187,6 +184,29 @@ class OnlineSpeakerClusterer:
             return self._assign_locked(embedding, duration_seconds,
                                        fallback_label, can_shape)
 
+    @staticmethod
+    def _cluster_sim(embedding: np.ndarray, spk: dict) -> tuple[float, int]:
+        """Return (max_cosine_sim, best_centroid_index) across a speaker's exemplars."""
+        centroids = spk.get("centroids")
+        if not centroids:
+            return float(np.dot(embedding, spk["centroid"])), 0
+        best_i, best_s = 0, -1.0
+        for i, c in enumerate(centroids):
+            s = float(np.dot(embedding, c))
+            if s > best_s:
+                best_s = s
+                best_i = i
+        return best_s, best_i
+
+    def _update_centroid(self, spk: dict, embedding: np.ndarray, idx: int = 0) -> None:
+        centroids = spk.setdefault("centroids", [spk["centroid"]])
+        updated = self.momentum * centroids[idx] + (1 - self.momentum) * embedding
+        norm = float(np.linalg.norm(updated))
+        if norm > 0:
+            updated = updated / norm
+        centroids[idx] = updated
+        spk["centroid"] = centroids[0]
+
     def _assign_locked(self, embedding, duration_seconds, fallback_label,
                        can_shape):
         import time as _time
@@ -196,11 +216,11 @@ class OnlineSpeakerClusterer:
         # or heavily degraded utterance must not bend cluster geometry
         confident = duration_seconds >= self.confirm_seconds and can_shape
 
-        best_label, best_sim = None, -1.0
+        best_label, best_sim, best_idx = None, -1.0, 0
         for label, spk in self.speakers.items():
-            sim = float(np.dot(embedding, spk["centroid"]))
+            sim, idx = self._cluster_sim(embedding, spk)
             if sim > best_sim:
-                best_label, best_sim = label, sim
+                best_label, best_sim, best_idx = label, sim, idx
 
         # ---- case 1: confident join of an existing speaker
         if best_label is not None and best_sim >= self.threshold:
@@ -208,9 +228,7 @@ class OnlineSpeakerClusterer:
                 spk = self.speakers[best_label]
                 spk["count"] += 1
                 if confident:
-                    spk["centroid"] = (self.momentum * spk["centroid"]
-                                       + (1 - self.momentum) * embedding)
-                    spk["centroid"] /= np.linalg.norm(spk["centroid"])
+                    self._update_centroid(spk, embedding, best_idx)
             self.decision_log.append({"label": best_label, "sim": best_sim,
                                       "decision": "join" if reliable else "join_short"})
             return best_label, best_sim
@@ -253,9 +271,7 @@ class OnlineSpeakerClusterer:
                     # matched each other but not the existing centroid.
                     if best_label is not None and best_sim >= self.clone_reject_sim:
                         spk = self.speakers[best_label]
-                        spk["centroid"] = (self.momentum * spk["centroid"]
-                                           + (1 - self.momentum) * embedding)
-                        spk["centroid"] /= np.linalg.norm(spk["centroid"])
+                        self._update_centroid(spk, embedding, best_idx)
                         spk["count"] += 1
                         self.decision_log.append(
                             {"label": best_label, "sim": best_sim,
@@ -297,27 +313,28 @@ class OnlineSpeakerClusterer:
         if best_label is not None and best_sim >= self.weak_threshold:
             if confident and best_sim >= self.drift_update_sim:
                 spk = self.speakers[best_label]
-                spk["centroid"] = (self.momentum * spk["centroid"]
-                                   + (1 - self.momentum) * embedding)
-                spk["centroid"] /= np.linalg.norm(spk["centroid"])
+                self._update_centroid(spk, embedding, best_idx)
                 spk["count"] += 1
             return best_label, best_sim
         return (fallback_label or best_label or "UNKNOWN"), best_sim
 
     def merge(self, source_label: str, target_label: str) -> bool:
-        """Merge source_label's centroid into target_label so future utterances
+        """Merge source_label's centroids into target_label so future utterances
         from either voice cluster together. Returns True if centroids merged."""
         if not source_label or not target_label or source_label == target_label:
             return False
         with self._lock:
+            self.pending.clear()
             src = self.speakers.get(source_label)
             tgt = self.speakers.get(target_label)
             if src is None or tgt is None:
                 return False
-            merged = src["centroid"] * src["count"] + tgt["centroid"] * tgt["count"]
-            norm = float(np.linalg.norm(merged))
-            if norm > 0:
-                tgt["centroid"] = merged / norm
+            tgt_list = list(tgt.get("centroids") or [tgt["centroid"]])
+            src_list = list(src.get("centroids") or [src["centroid"]])
+            for c in src_list:
+                if len(tgt_list) < 6:
+                    tgt_list.append(c.copy())
+            tgt["centroids"] = tgt_list
             tgt["count"] += src["count"]
             del self.speakers[source_label]
             return True

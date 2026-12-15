@@ -1008,12 +1008,10 @@ function handleEvent(ev) {
       break;
 
     case "speakers_reset":
-      // server forgot all voice centroids, but label numbering continues -
-      // so old labels never get reused and the user's manual renames stay
-      // valid for the history they describe. Only the legend ordering
-      // restarts; wiping names would destroy rename work the user did
-      // mid-meeting (and the server keeps them too - export stays consistent)
-      updateSpeakerNames();
+      // server forgot all voice centroids; clear sidebar speaker list so new
+      // voices enroll fresh, while leaving already-rendered transcript text intact
+      state.speakers = state.speakers.You !== undefined ? { You: state.speakers.You } : {};
+      state.speakerOrder = [];
       renderSpeakers();
       toast("Speakers cleared - new voices enroll fresh", "success");
       break;

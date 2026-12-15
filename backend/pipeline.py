@@ -247,6 +247,7 @@ class Pipeline:
         """Mid-session speaker reset: forget all voice centroids so noise-
         polluted clustering starts over. Transcript history is untouched."""
         n = self.clusterer.reset_mid_session()
+        self.session.clear_last_speakers()
         self._broadcast({"type": "speakers_reset", "next": n})
         return n
 

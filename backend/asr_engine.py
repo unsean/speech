@@ -206,15 +206,19 @@ class ASREngine:
         detected_lang = top_tok[2:-2]
         detected_prob = float(top_prob)
 
-        # Bilingual ID/EN guard: Malay ('ms') is frequently confused with
-        # Indonesian ('id') on compressed meeting speech. If 'id' is in the
-        # top 3 candidates alongside 'ms', decode as 'id' to keep orthography
-        # Indonesian and avoid dropping valid speech as foreign.
-        if detected_lang == "ms":
-            top3 = {tok[2:-2]: float(prob) for tok, prob in results[:3]}
-            if "id" in top3:
-                detected_lang = "id"
-                detected_prob = max(detected_prob, top3["id"])
+        # Bilingual ID/EN guard:
+        # 1. Malay ('ms') is frequently confused with Indonesian ('id') on
+        #    compressed meeting speech.
+        # 2. If 'id' wins with low/moderate confidence while 'en' is strong in
+        #    the top-3, decoding with <|id|> causes Whisper to translate
+        #    English phrases into Indonesian ("fried rice" -> "nasi goreng").
+        top3 = {tok[2:-2]: float(prob) for tok, prob in results[:3]}
+        if detected_lang == "ms" and "id" in top3:
+            detected_lang = "id"
+            detected_prob = max(detected_prob, top3["id"])
+        if detected_lang == "id" and detected_prob < 0.78 and top3.get("en", 0.0) >= 0.20:
+            detected_lang = "en"
+            detected_prob = max(detected_prob, top3["en"])
 
         tokenizer = Tokenizer(
             m.hf_tokenizer,

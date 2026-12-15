@@ -37,9 +37,9 @@ class ASRConfig:
     # initial prompt keeps the decoder orthographically bilingual;
     # measured mean WER on code-switched speech: 14.4% -> 9.0%.
     base_prompt: str = (
-        "Meeting bahasa Indonesia dan English dicampur dalam satu kalimat. "
-        "Istilah seperti database, API, backend, frontend, deployment, "
-        "machine learning, latency, normalization, deadline tetap dalam English."
+        "Verbatim bilingual transcript in English and Bahasa Indonesia without translating. "
+        "Keep English phrases in English (e.g., fried rice, database, API, backend, frontend, "
+        "machine learning, latency, deployment, deadline) and Bahasa Indonesia in Indonesian."
     )
     # Sliding-window streaming parameters:
     window_max_seconds: float = 10.0   # hard cap per transcription window
@@ -76,17 +76,16 @@ class DiarizationConfig:
     # same voice (>=confirm_embedding_seconds each) within the pending window.
     # without this, every noisy/overlapped utterance spawned a phantom
     # speaker - real meetings produced dozens of false clusters.
-    confirm_embedding_seconds: float = 1.5
+    confirm_embedding_seconds: float = 1.1
     max_speakers: int = 10              # beyond this, force-join nearest
     weak_threshold: float = 0.45
     speaker_change_enabled: bool = True
-    speaker_change_min_seconds: float = 6.0  # skip sliding-window split below this
+    speaker_change_min_seconds: float = 3.5  # skip sliding-window split below this
     speaker_change_verify_passes: int = 2    # max verification passes per split
     # instant-creation tier: a long clean embedding matching NO centroid even
-    # weakly is a decisive new voice. Tightened after live meetings showed one
-    # degraded embedding (Zoom compression, echo) cloning a speaker instantly.
-    instant_new_seconds: float = 3.0
-    instant_new_sim: float = 0.25
+    # weakly is a decisive new voice.
+    instant_new_seconds: float = 2.5
+    instant_new_sim: float = 0.32
     # voice drift tracking: a confident embedding weak-matching a cluster
     # (drift_update_sim..similarity_threshold) is the same voice under degraded
     # audio - it folds into that cluster and nudges its centroid instead of
@@ -102,7 +101,7 @@ class DiarizationConfig:
     # audio, not a new speaker - it folds into that cluster instead. Sits just
     # above the measured different-voice ceiling (~0.29) so genuinely new
     # speakers still form.
-    clone_reject_sim: float = 0.30
+    clone_reject_sim: float = 0.48
     # pending window for second sightings: 45s was too short for real
     # meetings - a speaker who pauses >45s lost their pending slot and never
     # earned a label. Capacity raised likewise so several intermittent

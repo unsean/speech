@@ -64,6 +64,10 @@ class Session:
         with self.lock:
             self.last_speaker_by_channel[channel] = label
 
+    def clear_last_speakers(self) -> None:
+        with self.lock:
+            self.last_speaker_by_channel.clear()
+
     def last_speaker(self, channel: str) -> str | None:
         with self.lock:
             return self.last_speaker_by_channel.get(channel)
