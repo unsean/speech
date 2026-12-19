@@ -20,3 +20,4 @@ models/
 # per-user runtime state
 backend/user_prefs.json
 backend/session_backup.json
+.server.lock

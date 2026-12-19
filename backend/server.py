@@ -509,6 +509,22 @@ class TranscriptServer:
             res = await asyncio.to_thread(self.pipeline.merge_speakers, source, target)
             return {"ok": True, **res}
 
+        @app.post("/api/speakers/delete", dependencies=guard)
+        async def speakers_delete(label: str):
+            if not label or not LABEL_RE.match(label):
+                return JSONResponse({"error": "invalid speaker label"}, status_code=400)
+            if label == "You":
+                return JSONResponse({"error": "cannot delete the mic channel 'You'"},
+                                    status_code=400)
+            # only labels this session actually produced - deleting a label
+            # that does not exist would silently do nothing
+            known = (set(self.pipeline.clusterer.labels())
+                     | self.pipeline.session.known_labels())
+            if label not in known:
+                return JSONResponse({"error": "unknown speaker label"}, status_code=400)
+            res = await asyncio.to_thread(self.pipeline.delete_speaker, label)
+            return {"ok": True, **res}
+
         @app.post("/api/rename", dependencies=guard)
         async def rename(label: str, name: str):
             if not LABEL_RE.match(label) or len(name) > 64:

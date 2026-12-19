@@ -352,6 +352,16 @@ class Pipeline:
             "merged_centroid": merged_centroid,
         }
 
+    def delete_speaker(self, label: str) -> dict:
+        """Erase one speaker: forget its voice profile and strip its rows
+        from the transcript. Finals of that voice still in flight are
+        dropped by the session when they land."""
+        had_cluster = self.clusterer.delete(label)
+        removed = self.session.delete_speaker(label)
+        self._broadcast({"type": "speaker_deleted", "label": label,
+                         "removed": removed})
+        return {"label": label, "removed": removed, "had_cluster": had_cluster}
+
     def start(self, kinds: list[str], device_overrides: dict | None = None,
               external_channels: list[str] | None = None) -> dict:
         if not self.asr:
@@ -574,6 +584,11 @@ class Pipeline:
                                         text=data.get("text", ""),
                                         wallclock_start=data.get("wallclock_start", time.time()),
                                         wallclock_end=data.get("wallclock_end", time.time()))
+            if record is None:
+                # speaker was deleted mid-capture: retract the partial
+                self._broadcast({"type": "dropped", "channel": evt.channel,
+                                 "segment_id": evt.segment_id})
+                return
             self._broadcast({"type": "final", "channel": evt.channel,
                              "segment_id": evt.segment_id, **record})
             return
@@ -675,10 +690,11 @@ class Pipeline:
         )
 
     def _finalize_one(self, evt, data, embedding, duration_seconds,
-                      text, wallclock_start, wallclock_end) -> dict:
+                      text, wallclock_start, wallclock_end) -> dict | None:
         """Cluster attribution + session bookkeeping for one final piece
         (a whole utterance, or one subsegment of a split). Returns the
-        broadcastable record."""
+        broadcastable record, or None when the session dropped it because
+        the speaker was deleted mid-capture."""
         d = self.cfg.diarization
         can_shape = ((data.get("language_probability") or 0.0) >= d.shape_min_lp
                      and (data.get("avg_logprob") or 0.0) >= d.shape_min_alp)
@@ -705,7 +721,8 @@ class Pipeline:
         record.pop("embedding", None)
         record.pop("subsegments", None)
         record.pop("words", None)
-        self.session.add_final(evt.channel, evt.segment_id, record)
+        if not self.session.add_final(evt.channel, evt.segment_id, record):
+            return None
         return record
 
     def _emit_split_final(self, evt, data, subsegments, words) -> bool:
@@ -747,6 +764,8 @@ class Pipeline:
                 wallclock_start=piece["wallclock_start"],
                 wallclock_end=piece["wallclock_end"],
             )
+            if record is None:
+                continue  # speaker deleted mid-capture - piece dropped in session
             record["split_of_segment"] = True
             self._broadcast({"type": "final", "channel": evt.channel,
                              "segment_id": evt.segment_id, **record})

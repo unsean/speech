@@ -373,6 +373,15 @@ class OnlineSpeakerClusterer:
             del self.speakers[source_label]
             return True
 
+    def delete(self, label: str) -> bool:
+        """Forget one speaker's voice profile. Returns True if a cluster
+        existed (UNKNOWN has none - it is the unattributed bucket, not a
+        voice). If the person keeps talking afterwards they enroll as a
+        fresh speaker, which is the intended 'forget this voice' semantic."""
+        with self._lock:
+            self.pending.clear()
+            return self.speakers.pop(label, None) is not None
+
     def reset(self, restart_numbering: bool = True) -> None:
         """Clear all speaker knowledge. Numbering restarts only for a new
         capture session; a mid-session reset keeps counting so new speakers

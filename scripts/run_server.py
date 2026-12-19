@@ -36,8 +36,41 @@ def _lan_ipv4_hosts() -> list[str]:
     return sorted(h for h in hosts if not h.startswith("127."))
 
 
+def _acquire_single_instance_lock():
+    """Hold an OS-level file lock for the process lifetime. A second server
+    instance cannot acquire it and refuses to start: two concurrent servers
+    both write user_prefs.json (silently reverting each other's model/GPU
+    choices) and fight over the port. The OS releases the lock when the
+    process dies, so a crashed server never leaves a stale lock behind."""
+    import os
+    lock_path = Path(__file__).resolve().parent.parent / "backend" / ".server.lock"
+    try:
+        fh = open(lock_path, "a+b")
+    except OSError:
+        return None
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
 def _run_child(args) -> int:
     import uvicorn
+
+    _instance_lock = _acquire_single_instance_lock()
+    if _instance_lock is None:
+        print("ERROR: another server instance is already running. Close it "
+              "first (or use the restart button / /api/restart) - refusing "
+              "to start a second one.", flush=True)
+        return 1
+
     from backend.config import Config, apply_user_prefs
     from backend.server import TranscriptServer
 

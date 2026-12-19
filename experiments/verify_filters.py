@@ -240,6 +240,19 @@ check("merge onto cluster-less target moves the cluster",
 check("merge with cluster-less source is history-only",
       cl.merge("UNKNOWN", "SPEAKER_07") is False)
 
+# --- scenario G2: deleting a speaker forgets its voice; the voice then
+# re-enrolls as a fresh label rather than resurrecting the deleted one
+cl = OnlineSpeakerClusterer()
+cl.assign(e0, 2.0)                           # SPEAKER_00
+check("delete existing cluster reports True",
+      cl.delete("SPEAKER_00") is True and list(cl.speakers) == [])
+check("delete of unknown/clusterless label reports False",
+      cl.delete("UNKNOWN") is False)
+ldel, _ = cl.assign(drifted(e0, u, 0.9), 2.0)
+check("forgotten voice re-enrolls instead of resurrecting label",
+      ldel != "SPEAKER_00" and len(cl.speakers) == 1,
+      f"label={ldel} speakers={list(cl.speakers)}")
+
 # ---------------------------------------------------------------------------
 # Part 3: inference worker queue accounting, drain, lifecycle
 # ---------------------------------------------------------------------------
@@ -334,6 +347,51 @@ check("backup restores segments + speaker names",
       n_restored == 1 and "Dosen: halo semua" in s2.export_txt(),
       f"n={n_restored} export={s2.export_txt()!r}")
 check("backup file is consumed on restore", not bpath.exists())
+
+# --- scenario J2: deleting a speaker strips its rows, drops late in-flight
+# finals of that voice, and never affects surviving speakers
+s3 = Session()
+s3.add_final("loopback", 1, {"text": "halo semua", "speaker_label": "SPEAKER_00",
+                             "speaker_display": "SPEAKER_00",
+                             "wallclock_start": 1.0, "wallclock_end": 2.0})
+s3.add_final("loopback", 2, {"text": "noise frag", "speaker_label": "UNKNOWN",
+                             "speaker_display": "UNKNOWN",
+                             "wallclock_start": 3.0, "wallclock_end": 4.0})
+n_del = s3.delete_speaker("UNKNOWN")
+check("delete strips speaker rows and reports count",
+      n_del == 1 and "UNKNOWN" not in s3.export_txt() and "halo semua" in s3.export_txt(),
+      f"n={n_del} export={s3.export_txt()!r}")
+check("late final of deleted speaker is dropped",
+      s3.add_final("loopback", 3, {"text": "late frag", "speaker_label": "UNKNOWN",
+                                   "speaker_display": "UNKNOWN",
+                                   "wallclock_start": 5.0, "wallclock_end": 6.0}) is False
+      and "late frag" not in s3.export_txt())
+check("final of surviving speaker still lands",
+      s3.add_final("loopback", 4, {"text": "masih ada", "speaker_label": "SPEAKER_00",
+                                   "speaker_display": "SPEAKER_00",
+                                   "wallclock_start": 7.0, "wallclock_end": 8.0}) is True)
+s3.start()
+check("new capture session clears deleted labels",
+      s3.add_final("loopback", 5, {"text": "baru", "speaker_label": "UNKNOWN",
+                                   "speaker_display": "UNKNOWN",
+                                   "wallclock_start": 9.0, "wallclock_end": 10.0}) is True)
+
+# --- scenario J3: pipeline.delete_speaker forgets the voice + strips rows
+pk2 = Pipeline(Config())
+pk2_msgs = []
+pk2._broadcast = pk2_msgs.append
+pk2.clusterer.assign(unit(rng.standard_normal(192)), 2.0)   # SPEAKER_00
+label00 = list(pk2.clusterer.speakers)[0]
+pk2.session.add_final("loopback", 1, {"text": "x", "speaker_label": label00,
+                                      "speaker_display": label00,
+                                      "wallclock_start": 1.0, "wallclock_end": 2.0})
+res = pk2.delete_speaker(label00)
+check("pipeline delete forgets voice and strips rows",
+      res["had_cluster"] is True and res["removed"] == 1
+      and not pk2.clusterer.speakers and not pk2.session.segments)
+check("pipeline delete broadcasts speaker_deleted",
+      any(m.get("type") == "speaker_deleted" and m.get("label") == label00
+          for m in pk2_msgs))
 
 # --- scenario K: a vanished browser socket releases its channel
 class FakeTranscriber:

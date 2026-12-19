@@ -22,6 +22,10 @@ class Session:
         # rewrites history) - resolving at insertion keeps them from
         # resurrecting the merged-away speaker in the transcript and export
         self._label_aliases: dict[str, str] = {}
+        # deleted speakers: user removed them from the transcript, so finals
+        # still in flight for those voices must be dropped rather than
+        # re-adding a speaker the user just chose to erase
+        self._deleted_labels: set[str] = set()
         self.last_speaker_by_channel: dict[str, str] = {}
         self.started_at: float | None = None
         self.metrics: dict = {
@@ -38,6 +42,7 @@ class Session:
             # SPEAKER_00 would otherwise mislabel whoever gets the label next
             self.speaker_names.clear()
             self._label_aliases.clear()
+            self._deleted_labels.clear()
             self.metrics = {k: [] for k in self.metrics}
             self.started_at = time.time()
 
@@ -76,6 +81,23 @@ class Session:
             self.speaker_names.pop(source_label, None)
             return target_display
 
+    def delete_speaker(self, label: str) -> int:
+        """Remove a speaker's transcript rows and forget the label. Returns
+        the number of transcript rows removed. Finals still in flight for
+        this voice are dropped on arrival (see add_final) instead of
+        resurrecting a speaker the user just erased."""
+        with self.lock:
+            removed = sum(1 for s in self.segments
+                          if s.get("speaker_label") == label)
+            self.segments = [s for s in self.segments
+                             if s.get("speaker_label") != label]
+            self.speaker_names.pop(label, None)
+            self._deleted_labels.add(label)
+            for ch, spk in list(self.last_speaker_by_channel.items()):
+                if spk == label:
+                    del self.last_speaker_by_channel[ch]
+            return removed
+
     def remember_speaker(self, channel: str, label: str) -> None:
         with self.lock:
             self.last_speaker_by_channel[channel] = self._resolve_label(label)
@@ -101,7 +123,10 @@ class Session:
         with self.lock:
             self.partials.pop(f"{channel}:{segment_id}", None)
 
-    def add_final(self, channel: str, segment_id: int, record: dict) -> None:
+    def add_final(self, channel: str, segment_id: int, record: dict) -> bool:
+        """Append a final record. Returns False when the record was dropped
+        because its speaker was deleted mid-capture - the caller must then
+        retract the partial instead of broadcasting the final."""
         with self.lock:
             # a final already in flight when its speaker was merged away
             # still carries the old label - rewrite it instead of letting
@@ -111,12 +136,15 @@ class Session:
                 record["speaker_label"] = resolved
                 record["speaker_display"] = self.speaker_names.get(resolved, resolved)
             self.partials.pop(f"{channel}:{segment_id}", None)
+            if record.get("speaker_label") in self._deleted_labels:
+                return False
             self.segments.append(record)
             for key in ("inference_ms", "finalization_latency_ms"):
                 if key in record and isinstance(record[key], (int, float)):
                     self.metrics[key].append(record[key])
             if "rtf" in record and isinstance(record["rtf"], (int, float)):
                 self.metrics["rtf"].append(record["rtf"])
+            return True
 
     def snapshot(self) -> dict:
         with self.lock:

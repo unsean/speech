@@ -354,43 +354,69 @@ function renderSpeakers() {
     row.appendChild(chip);
     row.appendChild(input);
 
-    if (label !== "You" && mergeable.length >= 2) {
-      const mergeBtn = document.createElement("button");
-      mergeBtn.className = "speaker-merge-btn";
-      mergeBtn.title = `Merge ${label} into another speaker`;
-      mergeBtn.textContent = "⇄";
-      mergeBtn.onclick = () => {
-        if (row.querySelector(".speaker-merge-select")) {
-          row.querySelector(".speaker-merge-select").remove();
-          return;
+    if (label !== "You") {
+      const menuBtn = document.createElement("button");
+      menuBtn.className = "speaker-menu-btn";
+      menuBtn.title = `Actions for ${label}`;
+      menuBtn.textContent = "⋮";
+      menuBtn.onclick = (e) => {
+        e.stopPropagation();
+        const wasOpen = !!row.querySelector(".speaker-menu");
+        document.querySelectorAll(".speaker-menu").forEach(m => m.remove());
+        if (wasOpen) return;
+
+        const menu = document.createElement("div");
+        menu.className = "speaker-menu";
+        const targets = mergeTargets.filter(t => t !== label);
+        if (targets.length) {
+          for (const target of targets) {
+            const item = document.createElement("button");
+            item.className = "speaker-menu-item";
+            item.textContent = `Merge into ${speakerName(target)}`;
+            item.onclick = async () => {
+              menu.remove();
+              const res = await api(
+                "/api/speakers/merge?source=" + encodeURIComponent(label) +
+                "&target=" + encodeURIComponent(target),
+                { method: "POST" }
+              );
+              if (!res.ok) toast("Merge failed: " + await mergeError(res), "error");
+            };
+            menu.appendChild(item);
+          }
+        } else {
+          const none = document.createElement("div");
+          none.className = "speaker-menu-item disabled";
+          none.textContent = "No other speaker to merge into";
+          menu.appendChild(none);
         }
-        const sel = document.createElement("select");
-        sel.className = "speaker-merge-select";
-        const ph = document.createElement("option");
-        ph.value = "";
-        ph.textContent = "merge →";
-        sel.appendChild(ph);
-        for (const target of mergeTargets) {
-          if (target === label) continue;
-          const opt = document.createElement("option");
-          opt.value = target;
-          opt.textContent = speakerName(target);
-          sel.appendChild(opt);
-        }
-        sel.onchange = async () => {
-          const target = sel.value;
-          if (!target) return;
+        const del = document.createElement("button");
+        del.className = "speaker-menu-item danger";
+        del.textContent = `Delete ${speakerName(label)}`;
+        del.onclick = async () => {
+          menu.remove();
+          const lines = [...document.querySelectorAll(".seg .speaker")]
+            .filter(el => el.dataset.raw === label).length;
+          const msg = lines
+            ? `Delete ${speakerName(label)}? This also removes ${lines} transcript line${lines === 1 ? "" : "s"}. This cannot be undone.`
+            : `Delete ${speakerName(label)}? The voice profile is forgotten; if the person keeps talking they enroll as a new speaker.`;
+          if (!confirm(msg)) return;
           const res = await api(
-            "/api/speakers/merge?source=" + encodeURIComponent(label) +
-            "&target=" + encodeURIComponent(target),
+            "/api/speakers/delete?label=" + encodeURIComponent(label),
             { method: "POST" }
           );
-          if (!res.ok) toast("Merge failed: " + await mergeError(res), "error");
+          if (!res.ok) toast("Delete failed: " + await mergeError(res), "error");
+          // success feedback arrives via the speaker_deleted broadcast
         };
-        row.appendChild(sel);
-        sel.focus();
+        menu.appendChild(del);
+        row.appendChild(menu);
+        // any click elsewhere closes the menu (deferred so this opening
+        // click does not immediately close it)
+        setTimeout(() => {
+          document.addEventListener("click", () => menu.remove(), { once: true });
+        }, 0);
       };
-      row.appendChild(mergeBtn);
+      row.appendChild(menuBtn);
     }
 
     list.appendChild(row);
@@ -1158,6 +1184,21 @@ function handleEvent(ev) {
       toast(ev.merged_centroid === false
         ? `Merged ${ev.source} → ${speakerName(ev.target)} (history only — ${ev.source} had no voice profile)`
         : `Merged ${ev.source} → ${speakerName(ev.target)}`, "success");
+      break;
+
+    case "speaker_deleted":
+      document.querySelectorAll(".seg .speaker").forEach((el) => {
+        if (el.dataset.raw === ev.label) {
+          const row = el.closest(".seg");
+          if (row) row.remove();
+        }
+      });
+      delete state.speakers[ev.label];
+      state.speakerOrder = state.speakerOrder.filter(s => s !== ev.label);
+      renderSpeakers();
+      toast(ev.removed
+        ? `Deleted ${ev.label} and ${ev.removed} transcript line${ev.removed === 1 ? "" : "s"}`
+        : `Deleted ${ev.label}`, "success");
       break;
 
 
