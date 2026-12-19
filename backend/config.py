@@ -49,6 +49,8 @@ class ASRConfig:
     force_commit_seconds: float = 10.0 # commit sub-segment if utterance runs long
     min_utterance_seconds: float = 0.4 # ignore shorter speech blips
     max_queue_lag_seconds: float = 20.0 # drop stale finals if lag spikes beyond this
+    # model/hardware switch and restart wait this long for queued finals
+    switch_drain_timeout_seconds: float = 30.0
     use_vad_filter_inside_whisper: bool = False  # we do our own VAD upstream
 
 
@@ -161,6 +163,9 @@ class Config:
     capture: CaptureConfig = field(default_factory=CaptureConfig)
     host: str = "127.0.0.1"
     port: int = 8765
+    # extra hostnames the UI is reached under (LAN name/IP) when binding
+    # beyond loopback; Origin checks accept only loopback names plus these
+    allowed_hosts: list[str] = field(default_factory=list)
 
 
 DEFAULT_CONFIG = Config()

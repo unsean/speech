@@ -177,6 +177,217 @@ check("polluted centroid self-heals (no clone)", len(cl.speakers) == 1,
 check("centroid converges toward true voice", sim_after > sim_before,
       f"sim to true voice {sim_before:.2f} -> {sim_after:.2f}")
 
+# --- scenario F: merging into a full target keeps the source voice.
+# The target already holds MAX_CENTROIDS exemplars (variants of voice A);
+# the old code truncated and silently discarded the merged-in voice B.
+cl = OnlineSpeakerClusterer()
+cl.speakers["SPEAKER_00"] = {
+    "centroid": e0.copy(), "count": 6,
+    "centroids": [drifted(e0, unit(rng.standard_normal(192)), 0.9)
+                  for _ in range(OnlineSpeakerClusterer.MAX_CENTROIDS)],
+}
+cl.speakers["SPEAKER_01"] = {"centroid": e_other.copy(), "count": 3}
+cl._counter = 2
+ok = cl.merge("SPEAKER_01", "SPEAKER_00")
+n_cent = len(cl.speakers["SPEAKER_00"]["centroids"])
+lm, sm = cl.assign(drifted(e_other, unit(rng.standard_normal(192)), 0.9), 2.0)
+check("merge into full target reports centroids merged", ok is True)
+check("merged target stays within centroid cap",
+      n_cent <= OnlineSpeakerClusterer.MAX_CENTROIDS, f"centroids={n_cent}")
+check("source voice still matches target after full merge",
+      lm == "SPEAKER_00" and sm >= cl.threshold and len(cl.speakers) == 1,
+      f"label={lm} sim={sm:.2f} speakers={list(cl.speakers)}")
+la, sa = cl.assign(drifted(e0, unit(rng.standard_normal(192)), 0.9), 2.0)
+check("target's own voice still matches after full merge",
+      la == "SPEAKER_00" and sa >= cl.threshold, f"label={la} sim={sa:.2f}")
+
+# --- scenario G: target label without a cluster takes over the source
+# cluster, so the merged voice cannot return under its old label
+cl = OnlineSpeakerClusterer()
+cl.assign(e0, 2.0)                           # SPEAKER_00
+moved = cl.merge("SPEAKER_00", "SPEAKER_07")
+lg, _ = cl.assign(drifted(e0, u, 0.9), 2.0)
+check("merge onto cluster-less target moves the cluster",
+      moved is True and lg == "SPEAKER_07" and list(cl.speakers) == ["SPEAKER_07"],
+      f"moved={moved} label={lg} speakers={list(cl.speakers)}")
+check("merge with cluster-less source is history-only",
+      cl.merge("UNKNOWN", "SPEAKER_07") is False)
+
+# ---------------------------------------------------------------------------
+# Part 3: inference worker queue accounting, drain, lifecycle
+# ---------------------------------------------------------------------------
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from backend.inference_worker import InferenceWorker  # noqa: E402
+from backend.streaming_asr import ASRJob  # noqa: E402
+
+
+class FakeResult:
+    def __init__(self, text):
+        self.text = text
+
+
+class FakeASR:
+    device, compute_type, fallback, fallback_reason = "cpu", "int8", False, None
+    load_seconds = 0.0
+
+    def __init__(self, delay=0.0):
+        self.delay = delay
+
+    def transcribe(self, audio, **kw):
+        time.sleep(self.delay)
+        return FakeResult("hello")
+
+
+def make_job(kind, age=0.0, cancelled=False):
+    now = time.time()
+    return ASRJob(segment_id=1, channel="sim", kind=kind,
+                  audio=np.zeros(1600, dtype=np.float32), prompt=None,
+                  enqueued_wallclock=now - age, segment_start_wallclock=now,
+                  segment_end_wallclock=now, cancelled=cancelled)
+
+
+def run_worker(jobs, delay=0.0, drain=False):
+    """Queue jobs BEFORE the thread starts so ordering is deterministic."""
+    got = []
+    w = InferenceWorker(FakeASR(delay), None, lambda j, r: got.append((j, r)))
+    for j in jobs:
+        w.submit(j)
+    w.start()
+    drained = w.drain(10.0) if drain else None
+    w.stop()
+    w.join(timeout=10.0)
+    return got, drained, w
+
+
+# --- scenario H: an expired final with only a CANCELLED draft behind it is
+# not "newer work waiting" - it must still be transcribed (qsize() counted
+# the dead draft and the final was dropped as stale)
+final_job = make_job("final", age=100.0)
+got, _, w = run_worker([final_job, make_job("progressive", cancelled=True)])
+res = [r for j, r in got if j is final_job]
+check("expired final survives a cancelled draft in the queue",
+      len(res) == 1 and res[0] is not None and w.jobs_dropped_stale == 0,
+      f"results={res} dropped={w.jobs_dropped_stale}")
+
+# a genuinely newer live job behind it still triggers the stale drop
+old_final = make_job("final", age=100.0)
+got, _, w = run_worker([old_final, make_job("final")])
+check("expired final with live work behind it is still dropped",
+      w.jobs_dropped_stale == 1 and [r for j, r in got if j is old_final] == [None])
+
+# --- scenario I: drain() transcribes every queued final (even expired ones)
+# and discards queued drafts
+# (f0 keeps the worker busy while drain() begins, as a live final would)
+f0 = make_job("final")
+f1, f2, p1 = make_job("final", age=100.0), make_job("final"), make_job("progressive")
+got, drained, w = run_worker([f0, f1, p1, f2], delay=0.2, drain=True)
+by_job = {id(j): r for j, r in got}
+check("drain waits for the queue to empty", drained is True and w.jobs.unfinished_tasks == 0)
+check("drain transcribes all queued finals",
+      by_job.get(id(f1)) is not None and by_job.get(id(f2)) is not None,
+      f"f1={by_job.get(id(f1))} f2={by_job.get(id(f2))}")
+check("drain discards queued drafts", by_job.get(id(p1), 0) is None and p1.cancelled)
+
+# --- scenario J: transcript backup survives a restart (one-shot file)
+import tempfile  # noqa: E402
+from backend.session import Session  # noqa: E402
+
+bpath = Path(tempfile.gettempdir()) / "verify_filters_backup.json"
+s1 = Session()
+s1.add_final("loopback", 1, {"text": "halo semua", "speaker_label": "SPEAKER_00",
+                             "speaker_display": "SPEAKER_00",
+                             "wallclock_start": np.float32(100.0), "wallclock_end": 101.0})
+s1.rename_speaker("SPEAKER_00", "Dosen")
+s1.save_backup(bpath)
+s2 = Session()
+n_restored = s2.restore_backup(bpath)
+check("backup restores segments + speaker names",
+      n_restored == 1 and "Dosen: halo semua" in s2.export_txt(),
+      f"n={n_restored} export={s2.export_txt()!r}")
+check("backup file is consumed on restore", not bpath.exists())
+
+# --- scenario K: a vanished browser socket releases its channel
+class FakeTranscriber:
+    flushed = False
+
+    def flush(self):
+        self.flushed = True
+
+
+pk = Pipeline(Config())
+ft = FakeTranscriber()
+pk.channels = {"loopback": {"transcriber": ft}}
+pk.external_channels = {"loopback"}
+pk.audio_token = "tok"
+pk.running = True
+stopped = pk.remove_external("loopback")
+check("last external channel gone -> flushed, pipeline idle",
+      stopped is True and ft.flushed and not pk.running and pk.audio_token is None)
+pk.channels = {"loopback": {"transcriber": FakeTranscriber()},
+               "mic": {"transcriber": FakeTranscriber()}}
+pk.external_channels = {"loopback"}
+pk.running = True
+check("other channels keep the pipeline running",
+      pk.remove_external("loopback") is False and pk.running and "mic" in pk.channels)
+pk.stop()
+
+# --- scenario L: a failed model switch rolls back to the old engine
+import backend.pipeline as pl_mod  # noqa: E402
+
+
+class FakeEngine(FakeASR):
+    def __init__(self, model_size, device="cpu", compute_type="int8", beam_size=2):
+        if model_size == "broken":
+            raise RuntimeError("download failed")
+        super().__init__()
+        self.model_size = model_size
+
+
+real_engine, real_embedder = pl_mod.ASREngine, pl_mod.SpeakerEmbedder
+pl_mod.ASREngine = FakeEngine
+pl_mod.SpeakerEmbedder = lambda device="cpu": None
+try:
+    cfg_l = Config()
+    cfg_l.asr.model_size, cfg_l.asr.device, cfg_l.asr.compute_type = "small", "cpu", "int8"
+    pr = Pipeline(cfg_l)
+    pr.asr = FakeEngine("small")
+    pr._start_worker()
+    for name, call in (("model", lambda: pr.reload_asr("broken", "int8")),):
+        raised = False
+        try:
+            call()
+        except RuntimeError:
+            raised = True
+        check(f"failed {name} switch re-raises", raised)
+        check(f"failed {name} switch restores engine, worker and config",
+              pr.asr is not None and pr.asr.model_size == "small"
+              and pr.worker is not None and pr.worker.is_alive()
+              and cfg_l.asr.model_size == "small",
+              f"asr={pr.asr} worker={pr.worker} cfg={cfg_l.asr.model_size}")
+    pr.shutdown()
+finally:
+    pl_mod.ASREngine, pl_mod.SpeakerEmbedder = real_engine, real_embedder
+
+# --- scenario M: Origin allow-list of the server's access checks
+from backend.server import LABEL_RE, TranscriptServer  # noqa: E402
+
+import backend.server as srv_mod  # noqa: E402
+
+srv_mod.BACKUP_PATH = bpath      # never consume a real pending backup
+srv = TranscriptServer(Config())
+scope = {"server": ("127.0.0.1", 8765)}
+check("own origin accepted", srv._origin_ok("http://127.0.0.1:8765", scope)
+      and srv._origin_ok("http://localhost:8765/page", scope))
+check("foreign / rebound / wrong-port origins refused",
+      not srv._origin_ok("https://evil.example", scope)
+      and not srv._origin_ok("http://evil.example:8765", scope)
+      and not srv._origin_ok("http://127.0.0.1:9999", scope)
+      and not srv._origin_ok("null", scope))
+check("speaker label pattern rejects markup",
+      LABEL_RE.match("SPEAKER_03") and not LABEL_RE.match('"><img src=x onerror=alert(1)>'))
+
 print()
 if FAILURES:
     print(f"FAILED: {len(FAILURES)} check(s): {FAILURES}")

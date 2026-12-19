@@ -16,3 +16,7 @@ playdemo.log
 
 # model caches (downloaded automatically on first run)
 models/
+
+# per-user runtime state
+backend/user_prefs.json
+backend/session_backup.json

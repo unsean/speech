@@ -7,6 +7,32 @@
 
 const $ = (id) => document.getElementById(id);
 
+// ---------------------------------------------------------------- api
+// state-changing routes require the CSRF token the server embeds in the
+// page. A restarted backend issues a new one, so a 403 re-reads it once.
+let csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
+
+async function refreshCsrf() {
+  try {
+    const html = await (await window.fetch("/", { cache: "no-store" })).text();
+    const m = html.match(/name="csrf-token" content="([^"]+)"/);
+    if (m) csrfToken = m[1];
+  } catch (_) {}
+}
+
+async function api(url, opts = {}) {
+  const send = () => window.fetch(url, {
+    ...opts,
+    headers: { ...(opts.headers || {}), "X-CSRF-Token": csrfToken },
+  });
+  let res = await send();
+  if (res.status === 403) {
+    await refreshCsrf();
+    res = await send();
+  }
+  return res;
+}
+
 // ---------------------------------------------------------------- state
 const state = {
   ws: null,
@@ -263,6 +289,9 @@ function renderSpeakers() {
     return;
   }
   const mergeable = keys.filter(k => k !== "You");
+  // UNKNOWN / "?" are the unattributed bucket, not a voice: merging INTO
+  // them cannot move a voice profile, so they are sources only
+  const mergeTargets = mergeable.filter(k => k !== "UNKNOWN" && k !== "?");
   const mergeToggleBtn = $("btn-merge-speakers");
   const mergeBar = $("speaker-merge-bar");
   if (mergeToggleBtn) {
@@ -280,14 +309,16 @@ function renderSpeakers() {
         o1.value = k;
         o1.textContent = speakerName(k);
         srcSel.appendChild(o1);
+      }
+      for (const k of mergeTargets) {
         const o2 = document.createElement("option");
         o2.value = k;
         o2.textContent = speakerName(k);
         tgtSel.appendChild(o2);
       }
-      if (mergeable.length >= 2) {
-        srcSel.value = mergeable[mergeable.length - 1];
-        tgtSel.value = mergeable[0];
+      if (mergeable.length >= 2 && mergeTargets.length) {
+        tgtSel.value = mergeTargets[0];
+        srcSel.value = [...mergeable].reverse().find(k => k !== tgtSel.value) || mergeable[0];
       }
     }
   }
@@ -303,7 +334,7 @@ function renderSpeakers() {
     input.placeholder = "rename…";
     input.onchange = async () => {
       const name = input.value.trim() || label;
-      await fetch("/api/rename?label=" + encodeURIComponent(label) +
+      await api("/api/rename?label=" + encodeURIComponent(label) +
                   "&name=" + encodeURIComponent(name), { method: "POST" });
       state.speakers[label] = name;
       updateSpeakerNames();
@@ -328,7 +359,7 @@ function renderSpeakers() {
         ph.value = "";
         ph.textContent = "merge →";
         sel.appendChild(ph);
-        for (const target of mergeable) {
+        for (const target of mergeTargets) {
           if (target === label) continue;
           const opt = document.createElement("option");
           opt.value = target;
@@ -338,12 +369,12 @@ function renderSpeakers() {
         sel.onchange = async () => {
           const target = sel.value;
           if (!target) return;
-          const res = await fetch(
+          const res = await api(
             "/api/speakers/merge?source=" + encodeURIComponent(label) +
             "&target=" + encodeURIComponent(target),
             { method: "POST" }
           );
-          if (!res.ok) toast("Merge failed", "error");
+          if (!res.ok) toast("Merge failed: " + await mergeError(res), "error");
         };
         row.appendChild(sel);
         sel.focus();
@@ -352,6 +383,15 @@ function renderSpeakers() {
     }
 
     list.appendChild(row);
+  }
+}
+
+async function mergeError(res) {
+  try {
+    const data = await res.json();
+    return data.error || data.detail || res.status;
+  } catch (_) {
+    return res.status;
   }
 }
 
@@ -365,9 +405,19 @@ function updateSpeakerNames() {
   });
 }
 
+function clearTranscriptRows() {
+  document.querySelectorAll("#transcript .seg").forEach((el) => el.remove());
+  state.activePartials = {};
+  state.segCount = 0;
+  state.wordCount = 0;
+  $("stat-segments").textContent = "0";
+  $("stat-words").textContent = "0";
+  $("empty-state")?.classList.remove("hidden");
+}
+
 function langBadge(lang) {
   if (!lang) return "";
-  return `<span class="lang-badge">${lang}</span>`;
+  return `<span class="lang-badge">${escapeHtml(String(lang))}</span>`;
 }
 
 function addFinal(ev, isReplay) {
@@ -389,14 +439,34 @@ function addFinal(ev, isReplay) {
   // line is dimmed so a possibly-wrong sentence never reads as certain
   if (ev.low_confidence) seg.classList.add("low-conf");
   const time = new Date((ev.wallclock_end || Date.now() / 1000) * 1000);
-  seg.innerHTML = `
-    <div class="meta">
-      <span class="speaker ${speakerClass(label)}" data-raw="${label}">${escapeHtml(speakerName(label))}</span>
-      <span>${time.toLocaleTimeString()}</span>
-      ${langBadge(ev.language)}
-      ${ev.low_confidence ? '<span class="conf-badge" title="low confidence audio">?</span>' : ""}
-    </div>
-    <div class="text">${escapeHtml(ev.text)}</div>`;
+  // built node by node: labels and text come from the server (and from a
+  // restored backup), so none of it may be parsed as markup
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  const spk = document.createElement("span");
+  spk.className = "speaker " + speakerClass(label);
+  spk.dataset.raw = label;
+  spk.textContent = speakerName(label);
+  const when = document.createElement("span");
+  when.textContent = time.toLocaleTimeString();
+  meta.append(spk, when);
+  if (ev.language) {
+    const lang = document.createElement("span");
+    lang.className = "lang-badge";
+    lang.textContent = ev.language;
+    meta.append(lang);
+  }
+  if (ev.low_confidence) {
+    const conf = document.createElement("span");
+    conf.className = "conf-badge";
+    conf.title = "low confidence audio";
+    conf.textContent = "?";
+    meta.append(conf);
+  }
+  const body = document.createElement("div");
+  body.className = "text";
+  body.textContent = ev.text;
+  seg.append(meta, body);
   insertChronological(seg, ev.wallclock_start);
   state.segCount++;
   state.wordCount += ev.text.split(/\s+/).filter(Boolean).length;
@@ -425,7 +495,7 @@ function showListening(ev) {
   const speaker = ev.channel === "mic" ? "You" : "meeting";
   seg.innerHTML = `
     <div class="meta">
-      <span class="speaker ${speakerClass(speaker)}" data-raw="${speaker}">${escapeHtml(speakerName(speaker))}</span>
+      <span class="speaker ${speakerClass(speaker)}" data-raw="${escapeHtml(speaker)}">${escapeHtml(speakerName(speaker))}</span>
     </div>
     <div class="text listening-dots"><span class="stable"></span>listening…</div>`;
   insertChronological(seg, ev.wallclock_start);
@@ -444,7 +514,7 @@ function upsertPartial(ev) {
     const speaker = ev.speaker_hint || (ev.channel === "mic" ? "You" : "meeting");
     seg.innerHTML = `
       <div class="meta">
-        <span class="speaker ${speakerClass(speaker)}" data-raw="${speaker}">${escapeHtml(speakerName(speaker))}</span>
+        <span class="speaker ${speakerClass(speaker)}" data-raw="${escapeHtml(speaker)}">${escapeHtml(speakerName(speaker))}</span>
         ${langBadge(ev.language)}
       </div>
       <div class="text"></div>`;
@@ -477,7 +547,8 @@ function insertChronological(seg, ts) {
 }
 
 function escapeHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 function maybeScroll() {
@@ -488,7 +559,7 @@ function maybeScroll() {
 // ---------------------------------------------------------------- devices
 async function loadDevices() {
   try {
-    const res = await fetch("/api/devices");
+    const res = await api("/api/devices");
     const data = await res.json();
     if (!data.devices) return;
     // mic indices are sounddevice's, loopback indices PyAudioWPatch's -
@@ -537,7 +608,7 @@ async function loadAudioSessions() {
   if (!sel || !card) return false;
 
   try {
-    const res = await fetch("/api/audio-sessions");
+    const res = await api("/api/audio-sessions");
     const data = await res.json();
     if (!data.supported) {
       card.classList.add("disabled");
@@ -726,8 +797,27 @@ async function startBrowserAudio(mode) {
     toast("Sharing Entire Screen audio (includes all open tabs/apps; use Browser Tab to isolate one tab)", "info", 6500);
   }
 
+  audioTracks[0].onended = () => {
+    if (state.ui === "listening") {
+      toast("Shared audio stopped", "info");
+      stopCapture();
+    }
+  };
+
+  state.browserAudio = { stream };
+}
+
+// second half of browser capture: the server only accepts audio on a channel
+// the current /api/start registered, from a socket carrying that session's
+// token - so the socket opens after start, not before
+async function connectBrowserAudio(token) {
+  const ba = state.browserAudio;
+  if (!ba?.stream) throw new Error("No shared audio stream");
+  if (!token) throw new Error("Server did not authorize browser audio");
+  const stream = ba.stream;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws/audio/loopback`);
+  const ws = new WebSocket(
+    `${proto}://${location.host}/ws/audio/loopback?token=${encodeURIComponent(token)}`);
   ws.binaryType = "arraybuffer";
   await new Promise((resolve, reject) => {
     ws.onopen = resolve;
@@ -758,13 +848,6 @@ async function startBrowserAudio(mode) {
 
   source.connect(proc);
   proc.connect(ctx.destination);
-
-  audioTracks[0].onended = () => {
-    if (state.ui === "listening") {
-      toast("Shared audio stopped", "info");
-      stopCapture();
-    }
-  };
 
   state.browserAudio = { stream, ctx, source, proc, ws };
 }
@@ -819,7 +902,7 @@ async function startCapture() {
   }
 
   try {
-    const res = await fetch("/api/start?" + params, { method: "POST" });
+    const res = await api("/api/start?" + params, { method: "POST" });
     const data = await res.json();
     if (!res.ok || data.error) {
       stopBrowserAudio();
@@ -842,6 +925,15 @@ async function startCapture() {
       toast("No audio source could be started — see errors above", "error", 7000);
       return;
     }
+    if (extKinds.length) {
+      try {
+        await connectBrowserAudio(data.audio_token);
+      } catch (e) {
+        await stopCapture();
+        toast("Start failed: " + (e.message || "browser audio"), "error", 7000);
+        return;
+      }
+    }
     for (const kind of data.started || []) {
       setSourceState(kind, "live");
       waveIdle(kind, false);
@@ -860,7 +952,7 @@ async function startCapture() {
 
 async function stopCapture() {
   stopBrowserAudio();
-  await fetch("/api/stop", { method: "POST" });
+  await api("/api/stop", { method: "POST" });
   setUi("idle");
   stopDurationTimer();
   for (const ch of ["mic", "loopback"]) { waveIdle(ch, true); setSourceState(ch, "off"); }
@@ -879,7 +971,7 @@ function connectWs() {
   ws.onopen = () => {
     setConn(true);
     // sync current server state
-    fetch("/api/status").then(r => r.json()).then(st => {
+    api("/api/status").then(r => r.json()).then(st => {
       state.modelsReady = st.models_ready;
       if (st.running) {
         setUi("listening");
@@ -917,6 +1009,10 @@ function handleEvent(ev) {
       // (or joining mid-meeting) wiped the visible transcript even though
       // the server carefully kept it. Replay history, then live events
       // continue on top.
+      // rows already on the page are dropped first: after a backend restart
+      // (or a reconnect) the snapshot is the truth, and replaying it on top
+      // of old rows showed lines Export TXT no longer contained
+      clearTranscriptRows();
       state.speakers = {};
       state.speakerOrder = [];
       for (const [label, name] of Object.entries(ev.speaker_names || {})) {
@@ -967,9 +1063,15 @@ function handleEvent(ev) {
       if (ev.model_size) syncModelSelect(ev.model_size, ev.compute_type);
       if (ev.hardware) updateHardwareUi(ev.hardware, false);
       if (ev.ready) {
+        // also the outcome of a failed switch the server rolled back: the
+        // previous model is serving again, so controls come back and the
+        // selector (synced above) shows what is actually loaded
         state.modelsReady = true;
         setModelStatus("ready", true);
         if (state.ui === "loading") setUi("idle");
+        if (ev.error) {
+          toast(`Model switch failed — still on ${ev.model_size || "previous model"}: ${ev.message}`, "error", 8000);
+        }
       } else if (ev.error) {
         state.modelsReady = false;
         setModelStatus("load failed", false);
@@ -1027,7 +1129,9 @@ function handleEvent(ev) {
       delete state.speakers[ev.source];
       state.speakerOrder = state.speakerOrder.filter(s => s !== ev.source);
       renderSpeakers();
-      toast(`Merged ${ev.source} → ${speakerName(ev.target)}`, "success");
+      toast(ev.merged_centroid === false
+        ? `Merged ${ev.source} → ${speakerName(ev.target)} (history only — ${ev.source} had no voice profile)`
+        : `Merged ${ev.source} → ${speakerName(ev.target)}`, "success");
       break;
 
 
@@ -1049,7 +1153,7 @@ window.addEventListener("DOMContentLoaded", () => {
   updateSourceVisuals();
 
   $("btn-reset-speakers").onclick = async () => {
-    const res = await fetch("/api/speakers/reset", { method: "POST" });
+    const res = await api("/api/speakers/reset", { method: "POST" });
     if (!res.ok) toast("Reset failed", "error");
     // success feedback arrives via the speakers_reset broadcast
   };
@@ -1067,7 +1171,7 @@ window.addEventListener("DOMContentLoaded", () => {
     updateHardwareUi(state.hardware, true);
     setModelStatus(wantGpu ? "switching to GPU…" : "switching to CPU…", false);
     try {
-      const res = await fetch("/api/hardware", {
+      const res = await api("/api/hardware", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ use_gpu: wantGpu }),
@@ -1088,7 +1192,7 @@ window.addEventListener("DOMContentLoaded", () => {
     setUi("loading");
     setModelStatus(`loading ${modelSize}…`, false);
     try {
-      const res = await fetch(
+      const res = await api(
         "/api/model?model_size=" + encodeURIComponent(modelSize) +
         "&compute_type=" + encodeURIComponent(computeType),
         { method: "POST" }
@@ -1110,7 +1214,7 @@ window.addEventListener("DOMContentLoaded", () => {
     setModelStatus("restarting backend…", false);
     toast("Restarting backend processes…", "info");
     try {
-      await fetch("/api/restart", { method: "POST" });
+      await api("/api/restart", { method: "POST" });
     } catch (_) {
       // Expected if uvicorn closes the connection during restart; WS auto-reconnects
     } finally {
@@ -1129,12 +1233,12 @@ window.addEventListener("DOMContentLoaded", () => {
       toast("Choose two different speakers to merge", "error");
       return;
     }
-    const res = await fetch(
+    const res = await api(
       "/api/speakers/merge?source=" + encodeURIComponent(source) +
       "&target=" + encodeURIComponent(target),
       { method: "POST" }
     );
-    if (!res.ok) toast("Merge failed", "error");
+    if (!res.ok) toast("Merge failed: " + await mergeError(res), "error");
     else $("speaker-merge-bar")?.classList.add("hidden");
   };
 
@@ -1147,7 +1251,7 @@ window.addEventListener("DOMContentLoaded", () => {
   };
 
   $("btn-export").onclick = async () => {
-    const res = await fetch("/api/export.txt");
+    const res = await api("/api/export.txt");
     if (!res.ok) { toast("Export failed", "error"); return; }
     const text = await res.text();
     if (!text.trim()) { toast("Nothing to export yet", "error"); return; }

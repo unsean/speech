@@ -11,6 +11,7 @@ Threading model:
 
 from __future__ import annotations
 
+import secrets
 import time
 
 from .asr_engine import ASREngine, detect_hardware, resolve_device_and_compute
@@ -64,6 +65,8 @@ class Pipeline:
         # suppression: stationary noise makes Whisper emit the identical
         # short artifact phrase over and over; people do not
         self._last_short_final: dict[str, tuple[float, str]] = {}
+        self.external_channels: set[str] = set()
+        self.audio_token: str | None = None
 
     # ------------------------------------------------------------ lifecycle
 
@@ -109,43 +112,108 @@ class Pipeline:
             self.embedder = SpeakerEmbedder(device=self.asr.device)
             progress("embedder ready")
         if self.worker is None:
-            self.worker = InferenceWorker(
-                self.asr, self.embedder, self._on_worker_result,
-                language=self.cfg.asr.language,
-                diarization_cfg=self.cfg.diarization,
-                max_queue_lag_seconds=self.cfg.asr.max_queue_lag_seconds,
-            )
-            self.worker.start()
+            self._start_worker()
+
+    def _start_worker(self) -> None:
+        self.worker = InferenceWorker(
+            self.asr, self.embedder, self._on_worker_result,
+            language=self.cfg.asr.language,
+            diarization_cfg=self.cfg.diarization,
+            max_queue_lag_seconds=self.cfg.asr.max_queue_lag_seconds,
+        )
+        self.worker.start()
+
+    def _stop_worker(self) -> None:
+        """Finish speech that is already queued, then stop the worker.
+        Finals are transcribed (drafts discarded) so a model/hardware switch
+        or restart never eats the last thing somebody said."""
+        if self.worker is None:
+            return
+        if not self.worker.drain(self.cfg.asr.switch_drain_timeout_seconds):
+            print("[pipeline] worker drain timed out - queued speech dropped",
+                  flush=True)
+        self.worker.stop()
+        self.worker.join(timeout=3.0)
+        self.worker = None
+
+    def _engine_state(self) -> dict | None:
+        """What is needed to rebuild the current engine after a failed swap."""
+        if self.asr is None:
+            return None
+        return {
+            "model_size": self.cfg.asr.model_size,
+            "device": self.asr.device,
+            "compute_type": self.asr.compute_type,
+            "requested_gpu": self._requested_gpu,
+            "fallback": self._hw_fallback,
+            "fallback_reason": self._hw_fallback_reason,
+        }
+
+    def _restore_engine(self, old: dict | None, progress) -> None:
+        """Roll back to the engine that was serving before a failed swap, so
+        the failure costs the user the switch but not transcription itself."""
+        import gc
+        import torch
+
+        if old is None:
+            return
+        self.asr = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        progress(f"restoring {old['model_size']} ({old['device']}/{old['compute_type']})…")
+        self.asr = ASREngine(
+            model_size=old["model_size"],
+            device=old["device"],
+            compute_type=old["compute_type"],
+            beam_size=self.cfg.asr.beam_size,
+        )
+        self.cfg.asr.model_size = old["model_size"]
+        self.cfg.asr.device = self.asr.device
+        self.cfg.asr.compute_type = self.asr.compute_type
+        self._requested_gpu = old["requested_gpu"]
+        self._hw_fallback = old["fallback"] or self.asr.fallback
+        self._hw_fallback_reason = self.asr.fallback_reason or old["fallback_reason"]
+        if self.cfg.diarization.enabled and self.embedder is None:
+            self.embedder = SpeakerEmbedder(device=self.asr.device)
+        self._start_worker()
 
     def reload_asr(self, model_size: str, compute_type: str = "int8_float16", progress=None) -> None:
-        """Swap the Whisper model in-place without reloading the speaker embedder."""
+        """Swap the Whisper model in-place without reloading the speaker embedder.
+
+        The old engine is released before the new one loads (both do not fit
+        a 4 GB card together), so config, prefs and worker only change once
+        the new engine exists; on failure the old engine is rebuilt and the
+        error re-raised."""
         import gc
         import torch
 
         progress = progress or (lambda msg: None)
         if self.running:
             self.stop()
-        if self.worker is not None:
-            self.worker.stop()
-            self.worker.join(timeout=3.0)
-            self.worker = None
+        old = self._engine_state()
+        self._stop_worker()
 
         self.asr = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        target_device = self.cfg.asr.device
-        resolved_dev, resolved_ct, fb, fb_reason = resolve_device_and_compute(
-            target_device, compute_type
-        )
-        progress(f"loading {model_size} ({resolved_dev}/{resolved_ct})…")
-        self.asr = ASREngine(
-            model_size=model_size,
-            device=resolved_dev,
-            compute_type=resolved_ct,
-            beam_size=self.cfg.asr.beam_size,
-        )
+        try:
+            resolved_dev, resolved_ct, fb, fb_reason = resolve_device_and_compute(
+                self.cfg.asr.device, compute_type
+            )
+            progress(f"loading {model_size} ({resolved_dev}/{resolved_ct})…")
+            asr = ASREngine(
+                model_size=model_size,
+                device=resolved_dev,
+                compute_type=resolved_ct,
+                beam_size=self.cfg.asr.beam_size,
+            )
+        except Exception:
+            self._restore_engine(old, progress)
+            raise
+        self.asr = asr
         self.cfg.asr.model_size = model_size
         self.cfg.asr.device = self.asr.device
         self.cfg.asr.compute_type = self.asr.compute_type
@@ -156,22 +224,18 @@ class Pipeline:
             "compute_type": self.cfg.asr.compute_type,
             "use_gpu": self.cfg.asr.device == "cuda",
         })
-        self.worker = InferenceWorker(
-            self.asr, self.embedder, self._on_worker_result,
-            language=self.cfg.asr.language,
-            diarization_cfg=self.cfg.diarization,
-            max_queue_lag_seconds=self.cfg.asr.max_queue_lag_seconds,
-        )
-        self.worker.start()
+        self._start_worker()
         progress(f"{model_size} ready on {self.asr.device}/{self.asr.compute_type} in {self.asr.load_seconds:.1f}s")
 
     def switch_hardware(self, use_gpu: bool, progress=None) -> dict:
-        """Live-switch STT + speaker embedder between CUDA GPU and CPU."""
+        """Live-switch STT + speaker embedder between CUDA GPU and CPU.
+        Rolls back to the previous engine and embedder if loading fails."""
         import gc
         import torch
 
         progress = progress or (lambda msg: None)
         self._hw_info = detect_hardware()
+        old = self._engine_state()
         self._requested_gpu = bool(use_gpu)
 
         requested_device = "cuda" if use_gpu else "cpu"
@@ -200,10 +264,7 @@ class Pipeline:
 
         if self.running:
             self.stop()
-        if self.worker is not None:
-            self.worker.stop()
-            self.worker.join(timeout=3.0)
-            self.worker = None
+        self._stop_worker()
 
         self.asr = None
         self.embedder = None
@@ -211,29 +272,29 @@ class Pipeline:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        progress(f"switching to {resolved_dev.upper()} ({resolved_ct})…")
-        self.asr = ASREngine(
-            model_size=self.cfg.asr.model_size,
-            device=resolved_dev,
-            compute_type=resolved_ct,
-            beam_size=self.cfg.asr.beam_size,
-        )
+        try:
+            progress(f"switching to {resolved_dev.upper()} ({resolved_ct})…")
+            asr = ASREngine(
+                model_size=self.cfg.asr.model_size,
+                device=resolved_dev,
+                compute_type=resolved_ct,
+                beam_size=self.cfg.asr.beam_size,
+            )
+            embedder = None
+            if self.cfg.diarization.enabled:
+                progress(f"loading speaker embedder ({asr.device})…")
+                embedder = SpeakerEmbedder(device=asr.device)
+        except Exception:
+            asr = None
+            self._restore_engine(old, progress)
+            raise
+        self.asr = asr
+        self.embedder = embedder
         self.cfg.asr.device = self.asr.device
         self.cfg.asr.compute_type = self.asr.compute_type
         self._hw_fallback = fb or self.asr.fallback
         self._hw_fallback_reason = self.asr.fallback_reason or fb_reason
-
-        if self.cfg.diarization.enabled:
-            progress(f"loading speaker embedder ({self.asr.device})…")
-            self.embedder = SpeakerEmbedder(device=self.asr.device)
-
-        self.worker = InferenceWorker(
-            self.asr, self.embedder, self._on_worker_result,
-            language=self.cfg.asr.language,
-            diarization_cfg=self.cfg.diarization,
-            max_queue_lag_seconds=self.cfg.asr.max_queue_lag_seconds,
-        )
-        self.worker.start()
+        self._start_worker()
 
         save_user_prefs({
             "use_gpu": self.cfg.asr.device == "cuda",
@@ -260,6 +321,7 @@ class Pipeline:
             "source": source_label,
             "target": target_label,
             "target_display": target_display,
+            "merged_centroid": merged_centroid,
         })
         return {
             "source": source_label,
@@ -280,6 +342,11 @@ class Pipeline:
         gen = self._generation
 
         external = set(external_channels or [])
+        # browser-fed channels: only these accept WebSocket audio, and only
+        # from a socket presenting this session's token
+        self.external_channels = set(external)
+        self.audio_token = secrets.token_urlsafe(24) if external else None
+        result_token = {"audio_token": self.audio_token} if external else {}
         all_channels = list(dict.fromkeys([*kinds, *external]))
         hw_kinds = [k for k in kinds if k not in external]
 
@@ -311,6 +378,7 @@ class Pipeline:
 
         started = list(dict.fromkeys([*result.get("started", []), *external]))
         result["started"] = started
+        result.update(result_token)
         self.running = True
         self._broadcast({"type": "state", "state": "listening",
                          "channels": started,
@@ -319,9 +387,25 @@ class Pipeline:
 
     def feed_external(self, kind: str, pcm, wallclock: float | None = None) -> None:
         """Feed 16 kHz mono float32 PCM from an external source (e.g. browser WebSocket)."""
-        if not self.running:
+        if not self.running or kind not in self.external_channels:
             return
         self._feed(kind, pcm, wallclock if wallclock is not None else time.time())
+
+    def remove_external(self, kind: str) -> bool:
+        """The browser socket feeding ``kind`` is gone: close its open
+        utterance and drop the channel. Without this a page reload left the
+        pipeline 'running' on a channel nothing feeds, and the next Start was
+        answered with 'already running'. Stops the pipeline when it was the
+        last channel; returns True in that case."""
+        self.external_channels.discard(kind)
+        ch = self.channels.pop(kind, None)
+        if ch is None:
+            return False
+        ch["transcriber"].flush()
+        if self.running and not self.channels:
+            self.stop()
+            return True
+        return False
 
     def stop(self) -> None:
         self.capture.stop_all()
@@ -333,13 +417,13 @@ class Pipeline:
             ch["transcriber"].flush()
         self.running = False
         self.channels.clear()
+        self.external_channels = set()
+        self.audio_token = None
         self._broadcast({"type": "state", "state": "idle"})
 
     def shutdown(self) -> None:
         self.stop()
-        if self.worker:
-            self.worker.stop()
-            self.worker.join(timeout=3.0)
+        self._stop_worker()
 
     # -------------------------------------------------------------- flow
 

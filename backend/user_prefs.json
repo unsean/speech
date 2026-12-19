@@ -1,5 +1,0 @@
-{
-  "use_gpu": true,
-  "model_size": "large-v3-turbo",
-  "compute_type": "int8_float16"
-}

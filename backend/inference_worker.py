@@ -48,6 +48,7 @@ class InferenceWorker(threading.Thread):
         self.jobs: queue.PriorityQueue = queue.PriorityQueue()
         self._seq = itertools.count()
         self._stop_event = threading.Event()
+        self._draining = False
         self.jobs_processed = 0
         self.jobs_dropped_stale = 0
 
@@ -58,6 +59,35 @@ class InferenceWorker(threading.Thread):
     def submit(self, job: ASRJob) -> None:
         prio = 0 if job.kind == "final" else 1
         self.jobs.put((prio, next(self._seq), job))
+
+    def _live_pending(self) -> int:
+        """Queued jobs that will still do work. Cancelled drafts sit in the
+        queue until the loop pops them, so qsize() overstates the backlog -
+        counting them made a lone final look like it had newer work behind
+        it and get dropped as stale."""
+        with self.jobs.mutex:
+            return sum(1 for _, _, j in self.jobs.queue
+                       if j is not None and not j.cancelled)
+
+    def drain(self, timeout: float = 30.0) -> bool:
+        """Block until the queue is empty and nothing is in flight: every
+        queued final is transcribed, queued progressive drafts are discarded.
+        Call before stop() so speech that was already captured still reaches
+        the transcript. Returns False on timeout or when the thread is dead."""
+        if not self.is_alive():
+            return False
+        self._draining = True
+        try:
+            deadline = time.time() + timeout
+            with self.jobs.all_tasks_done:
+                while self.jobs.unfinished_tasks:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        return False
+                    self.jobs.all_tasks_done.wait(remaining)
+            return True
+        finally:
+            self._draining = False
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -236,13 +266,16 @@ class InferenceWorker(threading.Thread):
         while not self._stop_event.is_set():
             _, _, job = self.jobs.get()
             if job is None:
+                self.jobs.task_done()
                 break
             try:
                 if job.cancelled:
                     self.on_result(job, None)
                     continue
-                # Drop stale progressive partials if newer work is already queued
-                if job.kind == "progressive" and self.jobs.qsize() > 0:
+                pending = self._live_pending()
+                # Drop stale progressive partials if newer work is already
+                # queued, and every draft while draining for a model switch
+                if job.kind == "progressive" and (pending > 0 or self._draining):
                     job.cancelled = True
                     self.on_result(job, None)
                     continue
@@ -252,16 +285,17 @@ class InferenceWorker(threading.Thread):
                 # audio (e.g. CPU mode with a large model) and newer jobs are
                 # waiting, drop stale queued finals rather than compounding lag.
                 if (job.kind == "final"
-                        and self.jobs.qsize() > 0
+                        and pending > 0
+                        and not self._draining
                         and queue_lag > self.max_queue_lag_seconds):
                     self.jobs_dropped_stale += 1
                     print(f"[worker] dropped stale final (lag={queue_lag:.1f}s, "
-                          f"q={self.jobs.qsize()})", flush=True)
+                          f"q={pending})", flush=True)
                     self.on_result(job, None)
                     continue
 
-                under_backlog = self.jobs.qsize() >= 2 or queue_lag > 5.0
-                severe_backlog = self.jobs.qsize() >= 3 or queue_lag > 12.0
+                under_backlog = pending >= 2 or queue_lag > 5.0
+                severe_backlog = pending >= 3 or queue_lag > 12.0
 
                 result = self.asr.transcribe(
                     job.audio,
@@ -290,3 +324,5 @@ class InferenceWorker(threading.Thread):
                 traceback.print_exc()
                 err = type("Err", (), {"text": "", "error": str(exc)})
                 self.on_result(job, None)
+            finally:
+                self.jobs.task_done()

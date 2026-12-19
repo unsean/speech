@@ -6,8 +6,15 @@ import numpy as np
 import soundfile as sf
 import urllib.request
 
+def csrf_token():
+    # POST routes require the token the server embeds in its page
+    import re
+    html = urllib.request.urlopen("http://localhost:8765/", timeout=5).read().decode()
+    return re.search(r'name="csrf-token" content="([^"]+)"', html).group(1)
+
 def post(path):
-    req = urllib.request.Request("http://localhost:8765" + path, method="POST")
+    req = urllib.request.Request("http://localhost:8765" + path, method="POST",
+                                 headers={"X-CSRF-Token": csrf_token()})
     try:
         return json.loads(urllib.request.urlopen(req, timeout=5).read())
     except Exception as e:

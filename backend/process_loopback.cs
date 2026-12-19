@@ -109,8 +109,15 @@ namespace ProcessLoopback
         [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IMMDeviceEnumerator
         {
-            [PreserveSig] int EnumAudioEndpoints(int dataFlow, uint dwStateMask, out IntPtr ppDevices);
+            [PreserveSig] int EnumAudioEndpoints(int dataFlow, uint dwStateMask, out IMMDeviceCollection ppDevices);
             [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+        }
+
+        [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceCollection
+        {
+            [PreserveSig] int GetCount(out uint pcDevices);
+            [PreserveSig] int Item(uint nDevice, out IMMDevice ppDevice);
         }
 
         [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -210,32 +217,28 @@ namespace ProcessLoopback
             return sb.ToString();
         }
 
-        private static int ListAudioSessions()
+        private sealed class SessionInfo
         {
-            var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-            IMMDevice device;
-            int hr = enumerator.GetDefaultAudioEndpoint(0, 1, out device); // eRender=0, eMultimedia=1
-            if (hr != 0 || device == null)
-            {
-                Console.WriteLine("[]");
-                return 0;
-            }
+            public uint Pid;
+            public string Name;
+            public string Title;
+            public bool Active;
+        }
+
+        // Collect the sessions of one render endpoint into byPid. A process
+        // counts as active when any of its sessions on any endpoint is.
+        private static void CollectSessions(IMMDevice device, Dictionary<uint, SessionInfo> byPid)
+        {
             object mgrObj;
             Guid iidMgr = IID_IAudioSessionManager2;
-            hr = device.Activate(ref iidMgr, 23, IntPtr.Zero, out mgrObj); // CLSCTX_ALL=23
-            if (hr != 0 || mgrObj == null)
-            {
-                Console.WriteLine("[]");
-                return 0;
-            }
+            int hr = device.Activate(ref iidMgr, 23, IntPtr.Zero, out mgrObj); // CLSCTX_ALL=23
+            if (hr != 0 || mgrObj == null) return;
             var mgr = (IAudioSessionManager2)mgrObj;
             IAudioSessionEnumerator sessionEnum;
-            mgr.GetSessionEnumerator(out sessionEnum);
+            if (mgr.GetSessionEnumerator(out sessionEnum) != 0 || sessionEnum == null) return;
             int count = 0;
             sessionEnum.GetCount(out count);
 
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var items = new List<string>();
             for (int i = 0; i < count; i++)
             {
                 IAudioSessionControl ctrl;
@@ -251,26 +254,62 @@ namespace ProcessLoopback
                 ctrl2.GetProcessId(out pid);
                 if (pid == 0) continue;
 
-                string name = "";
-                string title = "";
+                SessionInfo info;
+                if (byPid.TryGetValue(pid, out info))
+                {
+                    if (stateVal == 1) info.Active = true;
+                    continue;
+                }
                 try
                 {
                     var p = Process.GetProcessById((int)pid);
-                    name = p.ProcessName + ".exe";
-                    title = p.MainWindowTitle ?? "";
+                    info = new SessionInfo
+                    {
+                        Pid = pid,
+                        Name = p.ProcessName + ".exe",
+                        Title = p.MainWindowTitle ?? "",
+                        Active = stateVal == 1,
+                    };
                 }
                 catch
                 {
                     continue;
                 }
+                byPid[pid] = info;
+            }
+        }
 
-                string key = name + "|" + pid;
-                if (seen.Contains(key)) continue;
-                seen.Add(key);
+        private static int ListAudioSessions()
+        {
+            var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            var byPid = new Dictionary<uint, SessionInfo>();
 
+            // every active render endpoint, not just the default one: an app
+            // routed to a headset or a second output has its session there
+            // and was invisible to the picker
+            IMMDeviceCollection devices;
+            int hr = enumerator.EnumAudioEndpoints(0, 1, out devices); // eRender=0, DEVICE_STATE_ACTIVE=1
+            uint deviceCount = 0;
+            if (hr == 0 && devices != null) devices.GetCount(out deviceCount);
+            for (uint d = 0; d < deviceCount; d++)
+            {
+                IMMDevice device;
+                if (devices.Item(d, out device) != 0 || device == null) continue;
+                try { CollectSessions(device, byPid); } catch { }
+            }
+            if (deviceCount == 0)
+            {
+                IMMDevice device;
+                hr = enumerator.GetDefaultAudioEndpoint(0, 1, out device); // eRender=0, eMultimedia=1
+                if (hr == 0 && device != null) CollectSessions(device, byPid);
+            }
+
+            var items = new List<string>();
+            foreach (var s in byPid.Values)
+            {
                 items.Add(string.Format(
                     "{{\"pid\":{0},\"name\":\"{1}\",\"title\":\"{2}\",\"active\":{3}}}",
-                    pid, JsonEscape(name), JsonEscape(title), stateVal == 1 ? "true" : "false"));
+                    s.Pid, JsonEscape(s.Name), JsonEscape(s.Title), s.Active ? "true" : "false"));
             }
 
             Console.WriteLine("[" + string.Join(",", items) + "]");

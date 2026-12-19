@@ -131,3 +131,63 @@ class Session:
                                               seg["speaker_display"])
                 lines.append(f"[{ts}] {name}: {seg['text']}")
             return "\n".join(lines) + ("\n" if lines else "")
+
+    # -------------------------------------------------------------- backup
+
+    def save_backup(self, path) -> int:
+        """Persist finals + speaker names so a backend restart does not lose
+        a transcript nobody exported yet. Returns the segment count."""
+        import json
+        import os
+
+        def plain(o):
+            # numpy scalars from the inference path are not JSON-native
+            return o.item() if hasattr(o, "item") else str(o)
+
+        with self.lock:
+            data = {"saved_at": time.time(),
+                    "started_at": self.started_at,
+                    "segments": list(self.segments),
+                    "speaker_names": dict(self.speaker_names)}
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, default=plain)
+        os.replace(tmp, path)
+        return len(data["segments"])
+
+    def restore_backup(self, path) -> int:
+        """Load a backup written by save_backup and delete it (one-shot: a
+        later ordinary launch must not resurrect an old meeting). Returns the
+        number of restored segments."""
+        import json
+        import os
+
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return 0
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        segments = [s for s in data.get("segments") or []
+                    if isinstance(s, dict) and "wallclock_start" in s
+                    and "speaker_label" in s and isinstance(s.get("text"), str)]
+        for s in segments:
+            s.setdefault("speaker_display", s["speaker_label"])
+        names = {str(k): str(v) for k, v in (data.get("speaker_names") or {}).items()}
+        with self.lock:
+            self.segments = segments
+            self.speaker_names = names
+            self.started_at = data.get("started_at")
+        return len(segments)
+
+    def known_labels(self) -> set[str]:
+        """Every speaker label the transcript or rename table refers to."""
+        with self.lock:
+            labels = {s.get("speaker_label") for s in self.segments}
+            labels.update(self.speaker_names)
+        labels.discard(None)
+        return labels

@@ -318,6 +318,35 @@ class OnlineSpeakerClusterer:
             return best_label, best_sim
         return (fallback_label or best_label or "UNKNOWN"), best_sim
 
+    # exemplars kept per speaker after a merge
+    MAX_CENTROIDS = 6
+
+    @classmethod
+    def _reduce_centroids(cls, centroids: list) -> list:
+        """Shrink to MAX_CENTROIDS by repeatedly averaging the closest pair.
+        Near-duplicates collapse first, so every distinct voice in the list
+        keeps an exemplar - truncating instead silently forgot whichever
+        voice was appended last."""
+        out = [c.copy() for c in centroids]
+        while len(out) > cls.MAX_CENTROIDS:
+            best, bi, bj = -2.0, 0, 1
+            for i in range(len(out)):
+                for j in range(i + 1, len(out)):
+                    s = float(np.dot(out[i], out[j]))
+                    if s > best:
+                        best, bi, bj = s, i, j
+            merged = out[bi] + out[bj]
+            norm = float(np.linalg.norm(merged))
+            if norm > 0:
+                merged = merged / norm
+            out[bi] = merged
+            del out[bj]
+        return out
+
+    def labels(self) -> list[str]:
+        with self._lock:
+            return list(self.speakers)
+
     def merge(self, source_label: str, target_label: str) -> bool:
         """Merge source_label's centroids into target_label so future utterances
         from either voice cluster together. Returns True if centroids merged."""
@@ -327,14 +356,19 @@ class OnlineSpeakerClusterer:
             self.pending.clear()
             src = self.speakers.get(source_label)
             tgt = self.speakers.get(target_label)
-            if src is None or tgt is None:
+            if src is None:
                 return False
+            if tgt is None:
+                # a target without a cluster (centroids were reset, or the
+                # label only exists in the transcript) takes over the source
+                # cluster - leaving it in place would bring the voice back
+                # under the label the user just merged away
+                self.speakers[target_label] = self.speakers.pop(source_label)
+                return True
             tgt_list = list(tgt.get("centroids") or [tgt["centroid"]])
             src_list = list(src.get("centroids") or [src["centroid"]])
-            for c in src_list:
-                if len(tgt_list) < 6:
-                    tgt_list.append(c.copy())
-            tgt["centroids"] = tgt_list
+            tgt["centroids"] = self._reduce_centroids(tgt_list + src_list)
+            tgt["centroid"] = tgt["centroids"][0]
             tgt["count"] += src["count"]
             del self.speakers[source_label]
             return True
