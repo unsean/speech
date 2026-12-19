@@ -48,6 +48,7 @@ const state = {
   latencySamples: [],
   activePartials: {},     // channel+utterance -> element being updated
   loopbackMode: "system", // system | tab | window
+  liveChannels: new Set(), // channels the current session actually started
   browserAudio: null,     // { stream, ctx, proc, ws } when using browser picker
   hardware: null,         // latest /api/hardware snapshot
   hwSwitching: false,
@@ -334,8 +335,15 @@ function renderSpeakers() {
     input.placeholder = "rename…";
     input.onchange = async () => {
       const name = input.value.trim() || label;
-      await api("/api/rename?label=" + encodeURIComponent(label) +
+      const res = await api("/api/rename?label=" + encodeURIComponent(label) +
                   "&name=" + encodeURIComponent(name), { method: "POST" });
+      if (!res.ok) {
+        // rejected (overlong/invalid): restore the real name - without this
+        // the input kept showing a value Export TXT never used
+        input.value = speakerName(label);
+        toast("Rename rejected by server", "error", 5000);
+        return;
+      }
       state.speakers[label] = name;
       updateSpeakerNames();
       renderSpeakers();
@@ -798,9 +806,18 @@ async function startBrowserAudio(mode) {
   }
 
   audioTracks[0].onended = () => {
+    // the user ended the share from the browser's own UI: only the shared
+    // channel is gone - the microphone must keep capturing. The server
+    // removes the external channel when the socket closes and idles the
+    // pipeline itself if nothing else is feeding it.
+    if (!state.browserAudio) return;
+    stopBrowserAudio();
+    setSourceState("loopback", "off");
+    waveIdle("loopback", true);
     if (state.ui === "listening") {
-      toast("Shared audio stopped", "info");
-      stopCapture();
+      toast(state.liveChannels?.has("mic")
+        ? "Shared audio stopped — microphone still listening"
+        : "Shared audio stopped", "info");
     }
   };
 
@@ -934,6 +951,7 @@ async function startCapture() {
         return;
       }
     }
+    state.liveChannels = new Set(data.started || []);
     for (const kind of data.started || []) {
       setSourceState(kind, "live");
       waveIdle(kind, false);
@@ -953,6 +971,7 @@ async function startCapture() {
 async function stopCapture() {
   stopBrowserAudio();
   await api("/api/stop", { method: "POST" });
+  state.liveChannels = new Set();
   setUi("idle");
   stopDurationTimer();
   for (const ch of ["mic", "loopback"]) { waveIdle(ch, true); setSourceState(ch, "off"); }
@@ -978,7 +997,11 @@ function connectWs() {
         startDurationTimer();
         // /api/status exposes capture as {kind: {alive, ...}}, not a list
         for (const [kind, info] of Object.entries(st.capture || {})) {
-          if (info && info.alive) { setSourceState(kind, "live"); waveIdle(kind, false); }
+          if (info && info.alive) {
+            state.liveChannels.add(kind);
+            setSourceState(kind, "live");
+            waveIdle(kind, false);
+          }
         }
       } else {
         setUi(st.models_ready ? "idle" : "loading");
@@ -1209,12 +1232,24 @@ window.addEventListener("DOMContentLoaded", () => {
     stopBrowserAudio();
     stopDurationTimer();
     for (const ch of ["mic", "loopback"]) { waveIdle(ch, true); setSourceState(ch, "off"); }
+    const prevUi = state.ui;
     state.modelsReady = false;
     setUi("loading");
     setModelStatus("restarting backend…", false);
     toast("Restarting backend processes…", "info");
     try {
-      await api("/api/restart", { method: "POST" });
+      const res = await api("/api/restart", { method: "POST" });
+      if (!res.ok) {
+        // the backend aborts the restart when the transcript backup cannot
+        // be written - nothing was torn down, so restore the UI as it was
+        const data = await res.json().catch(() => ({}));
+        toast("Restart aborted: " + (data.error || res.status), "error", 9000);
+        state.modelsReady = true;
+        setUi(prevUi === "loading" ? "idle" : prevUi);
+        setModelStatus("models ready", true);
+        btn.disabled = false;
+        return;
+      }
     } catch (_) {
       // Expected if uvicorn closes the connection during restart; WS auto-reconnects
     } finally {

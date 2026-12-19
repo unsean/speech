@@ -449,17 +449,28 @@ class TranscriptServer:
 
         @app.post("/api/restart", dependencies=guard)
         async def restart():
+            # write the backup BEFORE tearing anything down: if this write
+            # fails the restart is aborted and nothing is lost. Without the
+            # pre-write, a disk error after shutdown() meant the transcript
+            # was gone from memory AND never reached disk.
+            try:
+                await asyncio.to_thread(self.pipeline.session.save_backup, BACKUP_PATH)
+            except Exception as exc:
+                err = f"transcript backup failed - restart aborted: {exc}"
+                print(f"[server] {err}", flush=True)
+                return JSONResponse(status_code=500, content={"ok": False, "error": err})
             self.restart_requested = True
             self.models_ready = False
             await self.broadcast({"type": "model_status", "message": "restarting backend…", "ready": False})
             # shutdown() finalizes open utterances and drains the worker, so
-            # the backup below holds everything that was said - the new
-            # process restores it and the transcript stays exportable
+            # the rewrite below also carries the closing lines; if it fails,
+            # the pre-shutdown backup still holds everything but the final
+            # utterance instead of nothing at all
             await asyncio.to_thread(self.pipeline.shutdown)
             try:
                 await asyncio.to_thread(self.pipeline.session.save_backup, BACKUP_PATH)
             except Exception as exc:
-                print(f"[server] transcript backup failed: {exc}", flush=True)
+                print(f"[server] post-shutdown backup rewrite failed: {exc}", flush=True)
             if self._uvicorn_server is not None:
                 self._uvicorn_server.should_exit = True
                 return {"ok": True, "mode": "process"}

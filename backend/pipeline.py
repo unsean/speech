@@ -53,7 +53,13 @@ class Pipeline:
         self.worker: InferenceWorker | None = None
         self.capture = CaptureManager()
 
-        # per-channel processing state, created in start()
+        # per-channel processing state, created in start(). The lock
+        # serializes map mutation against iteration: a browser socket
+        # disconnecting (remove_external) while /api/stop iterates the map
+        # used to raise "dictionary changed size during iteration" and kill
+        # the stop halfway
+        import threading
+        self._ch_lock = threading.Lock()
         self.channels: dict[str, dict] = {}
         self.running = False
         # session generation: incremented on every start(). Jobs still in
@@ -219,6 +225,22 @@ class Pipeline:
         self.cfg.asr.compute_type = self.asr.compute_type
         self._hw_fallback = fb or self.asr.fallback
         self._hw_fallback_reason = self.asr.fallback_reason or fb_reason
+        # the engine may have silently fallen back to CPU inside its
+        # constructor (CUDA init failure): the speaker embedder must follow,
+        # because leaving it on the broken device makes every embedding
+        # extraction fail inside the worker thread
+        if (self.embedder is not None
+                and getattr(self.embedder, "device", None) != self.asr.device):
+            try:
+                progress(f"moving speaker embedder to {self.asr.device}…")
+                self.embedder = None
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                self.embedder = SpeakerEmbedder(device=self.asr.device)
+            except Exception as exc:
+                print(f"[pipeline] embedder device follow failed: {exc}", flush=True)
+                self.embedder = None
         save_user_prefs({
             "model_size": self.cfg.asr.model_size,
             "compute_type": self.cfg.asr.compute_type,
@@ -379,6 +401,17 @@ class Pipeline:
         started = list(dict.fromkeys([*result.get("started", []), *external]))
         result["started"] = started
         result.update(result_token)
+        # drop channel entries whose hardware never started: they are never
+        # fed, yet their presence kept the pipeline 'running' once the
+        # browser channel went away - a reloaded page was offered Stop even
+        # though nothing was recording
+        for kind in hw_kinds:
+            if kind not in result.get("started", []):
+                self.channels.pop(kind, None)
+        if not self.channels:
+            # every source failed: there is nothing to run, so stay idle -
+            # otherwise the next Start would be answered 'already running'
+            return result
         self.running = True
         self._broadcast({"type": "state", "state": "listening",
                          "channels": started,
@@ -397,12 +430,14 @@ class Pipeline:
         pipeline 'running' on a channel nothing feeds, and the next Start was
         answered with 'already running'. Stops the pipeline when it was the
         last channel; returns True in that case."""
-        self.external_channels.discard(kind)
-        ch = self.channels.pop(kind, None)
+        with self._ch_lock:
+            self.external_channels.discard(kind)
+            ch = self.channels.pop(kind, None)
+            last_channel = not self.channels
         if ch is None:
             return False
         ch["transcriber"].flush()
-        if self.running and not self.channels:
+        if self.running and last_channel:
             self.stop()
             return True
         return False
@@ -413,12 +448,18 @@ class Pipeline:
         # the VAD can never emit the end event and the last thing anyone
         # said would silently vanish. The final jobs still process normally
         # (same generation), so the closing transcripts reach the UI.
-        for ch in self.channels.values():
+        # Snapshot + clear under the lock: remove_external() popping a
+        # channel mid-iteration must not crash the stop, and a channel is
+        # flushed exactly once - here, or by remove_external if it won the
+        # pop first.
+        with self._ch_lock:
+            channels = list(self.channels.values())
+            self.running = False
+            self.channels.clear()
+            self.external_channels = set()
+            self.audio_token = None
+        for ch in channels:
             ch["transcriber"].flush()
-        self.running = False
-        self.channels.clear()
-        self.external_channels = set()
-        self.audio_token = None
         self._broadcast({"type": "state", "state": "idle"})
 
     def shutdown(self) -> None:

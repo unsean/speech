@@ -16,6 +16,12 @@ class Session:
         self.segments: list[dict] = []          # final segments, chronological
         self.partials: dict[int, dict] = {}     # segment_id -> live partial
         self.speaker_names: dict[str, str] = {}  # SPEAKER_00 -> "Lecturer"
+        # merge aliases: source label -> target label. Finals already in
+        # flight when a merge happens can still come out carrying the merged
+        # source label (their speaker fallback is read before the merge
+        # rewrites history) - resolving at insertion keeps them from
+        # resurrecting the merged-away speaker in the transcript and export
+        self._label_aliases: dict[str, str] = {}
         self.last_speaker_by_channel: dict[str, str] = {}
         self.started_at: float | None = None
         self.metrics: dict = {
@@ -31,6 +37,7 @@ class Session:
             # restarts every session, so a name given to last session's
             # SPEAKER_00 would otherwise mislabel whoever gets the label next
             self.speaker_names.clear()
+            self._label_aliases.clear()
             self.metrics = {k: [] for k in self.metrics}
             self.started_at = time.time()
 
@@ -46,6 +53,14 @@ class Session:
             else:
                 self.speaker_names.pop(label, None)
 
+    def _resolve_label(self, label: str | None) -> str | None:
+        """Follow merge-alias chains (A->B, B->C means A is really C)."""
+        seen = set()
+        while label in self._label_aliases and label not in seen:
+            seen.add(label)
+            label = self._label_aliases[label]
+        return label
+
     def merge_speakers(self, source_label: str, target_label: str) -> str:
         """Reassign all transcript segments from source_label to target_label."""
         with self.lock:
@@ -57,12 +72,13 @@ class Session:
             for ch, spk in list(self.last_speaker_by_channel.items()):
                 if spk == source_label:
                     self.last_speaker_by_channel[ch] = target_label
+            self._label_aliases[source_label] = target_label
             self.speaker_names.pop(source_label, None)
             return target_display
 
     def remember_speaker(self, channel: str, label: str) -> None:
         with self.lock:
-            self.last_speaker_by_channel[channel] = label
+            self.last_speaker_by_channel[channel] = self._resolve_label(label)
 
     def clear_last_speakers(self) -> None:
         with self.lock:
@@ -70,7 +86,7 @@ class Session:
 
     def last_speaker(self, channel: str) -> str | None:
         with self.lock:
-            return self.last_speaker_by_channel.get(channel)
+            return self._resolve_label(self.last_speaker_by_channel.get(channel))
 
     # ------------------------------------------------------------ transcript
 
@@ -87,6 +103,13 @@ class Session:
 
     def add_final(self, channel: str, segment_id: int, record: dict) -> None:
         with self.lock:
+            # a final already in flight when its speaker was merged away
+            # still carries the old label - rewrite it instead of letting
+            # the merged speaker reappear in the transcript and export
+            resolved = self._resolve_label(record.get("speaker_label"))
+            if resolved and resolved != record.get("speaker_label"):
+                record["speaker_label"] = resolved
+                record["speaker_display"] = self.speaker_names.get(resolved, resolved)
             self.partials.pop(f"{channel}:{segment_id}", None)
             self.segments.append(record)
             for key in ("inference_ms", "finalization_latency_ms"):

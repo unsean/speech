@@ -17,6 +17,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 RESTART_EXIT_CODE = 42
 
 
+def _lan_ipv4_hosts() -> list[str]:
+    """This machine's LAN IPv4 addresses."""
+    import socket
+    hosts = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            hosts.add(info[4][0])
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.0.2.1", 80))  # no traffic is actually sent
+        hosts.add(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    return sorted(h for h in hosts if not h.startswith("127."))
+
+
 def _run_child(args) -> int:
     import uvicorn
     from backend.config import Config, apply_user_prefs
@@ -31,12 +50,23 @@ def _run_child(args) -> int:
         cfg.asr.language = args.language
     cfg.host = args.host
     cfg.port = args.port
+    extra_hosts = list(args.allowed_host or [])
+    lan_hosts = _lan_ipv4_hosts() if args.host in ("0.0.0.0", "::") else []
+    if lan_hosts:
+        # binding wildcard is a deliberate choice to serve the LAN: the UI
+        # must actually work when opened at the machine's LAN address, so
+        # its own interface IPs join the origin allowlist (rebound foreign
+        # hostnames still fail the check)
+        extra_hosts.extend(h for h in lan_hosts if h not in extra_hosts)
+    cfg.allowed_hosts = extra_hosts
 
     server = TranscriptServer(cfg)
     uv_cfg = uvicorn.Config(server.app, host=args.host, port=args.port, log_level="warning")
     uv_server = uvicorn.Server(uv_cfg)
     server._uvicorn_server = uv_server
     print(f"open http://{args.host}:{args.port} in your browser", flush=True)
+    if lan_hosts:
+        print(f"LAN access: http://{lan_hosts[0]}:{args.port}", flush=True)
     uv_server.run()
     return RESTART_EXIT_CODE if server.restart_requested else 0
 
@@ -51,6 +81,9 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--language", default=None,
                     help="force language code (id/en); default auto-detect")
+    ap.add_argument("--allowed-host", action="append", default=[],
+                    help="extra hostname/IP allowed to drive the backend "
+                         "(repeatable); use when serving the UI to other machines")
     ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 

@@ -370,6 +370,143 @@ try:
 finally:
     pl_mod.ASREngine, pl_mod.SpeakerEmbedder = real_engine, real_embedder
 
+# --- scenario N: merged-away labels cannot reappear via late finals
+s3 = Session()
+s3.start()
+s3.add_final("loopback", 1, {"text": "hi", "speaker_label": "SPEAKER_00",
+                             "speaker_display": "SPEAKER_00", "wallclock_start": 1.0})
+s3.merge_speakers("SPEAKER_00", "SPEAKER_01")
+# a final already in flight when the merge happened still carries the old
+# label - it must be rewritten at insertion, not resurrect the merged speaker
+s3.add_final("loopback", 2, {"text": "late", "speaker_label": "SPEAKER_00",
+                             "speaker_display": "SPEAKER_00", "wallclock_start": 2.0})
+check("late final after merge is rewritten to the target",
+      "SPEAKER_00" not in s3.export_txt() and s3.export_txt().count("SPEAKER_01") == 2,
+      repr(s3.export_txt()))
+s3.merge_speakers("SPEAKER_01", "SPEAKER_02")
+s3.add_final("loopback", 3, {"text": "later", "speaker_label": "SPEAKER_00",
+                             "speaker_display": "SPEAKER_00", "wallclock_start": 3.0})
+check("merge alias chains resolve transitively",
+      s3.export_txt().count("SPEAKER_02") == 3 and "SPEAKER_00" not in s3.export_txt(),
+      repr(s3.export_txt()))
+s3.remember_speaker("mic", "SPEAKER_00")
+check("speaker fallback resolves aliases",
+      s3.last_speaker("mic") == "SPEAKER_02", f"got {s3.last_speaker('mic')}")
+
+# --- scenario O: unsupported fp16 never falls through to an invalid type
+import backend.asr_engine as asr_mod  # noqa: E402
+
+orig_detect = asr_mod.detect_hardware
+try:
+    asr_mod.detect_hardware = lambda: {
+        "gpu_available": True, "cuda_compute_types": ["int8", "float32"],
+        "cpu_compute_types": ["int8", "float32"],
+    }
+    dev, ct, fb, reason = asr_mod.resolve_device_and_compute("cuda", "float16")
+    check("unsupported fp16 request picks a supported cuda type",
+          dev == "cuda" and ct in ("int8", "float32"), f"{dev}/{ct}")
+    asr_mod.detect_hardware = lambda: {
+        "gpu_available": True,
+        "cuda_compute_types": ["float16", "int8", "int8_float16", "float32"],
+        "cpu_compute_types": ["int8", "float32"],
+    }
+    dev, ct, fb, reason = asr_mod.resolve_device_and_compute("cuda", "int8_float16")
+    check("supported compute request passes through",
+          dev == "cuda" and ct == "int8_float16", f"{dev}/{ct}")
+finally:
+    asr_mod.detect_hardware = orig_detect
+
+# --- scenario P: hardware channels that failed to start are pruned
+class FakeCapture:
+    def __init__(self, started, errors):
+        self._started, self._errors = started, errors
+
+    def start(self, kinds, make_cb, block_ms, device_overrides=None):
+        return {"started": list(self._started), "errors": dict(self._errors),
+                "devices": {}}
+
+    def stop_all(self):
+        pass
+
+
+pl_mod.ASREngine = FakeEngine
+pl_mod.SpeakerEmbedder = lambda device="cpu": None
+try:
+    cfg_p = Config()
+    cfg_p.asr.model_size, cfg_p.asr.device, cfg_p.asr.compute_type = "small", "cpu", "int8"
+    pp = Pipeline(cfg_p)
+    pp.asr = FakeEngine("small")
+    pp._start_worker()
+
+    pp.capture = FakeCapture(started=[], errors={"mic": "device not found"})
+    pp.start(["mic"])
+    check("all-sources-failed start stays idle with no channels",
+          not pp.running and not pp.channels,
+          f"running={pp.running} channels={list(pp.channels)}")
+
+    pp.capture = FakeCapture(started=[], errors={"mic": "device not found"})
+    pp.start(["mic"], external_channels=["loopback"])
+    check("failed mic channel is pruned, browser channel keeps session",
+          pp.running and "mic" not in pp.channels and "loopback" in pp.channels,
+          f"running={pp.running} channels={list(pp.channels)}")
+    check("browser reload then stops the pipeline instead of leaking it",
+          pp.remove_external("loopback") is True and not pp.running)
+    pp.shutdown()
+finally:
+    pl_mod.ASREngine, pl_mod.SpeakerEmbedder = real_engine, real_embedder
+
+# --- scenario Q: the speaker embedder follows the engine onto its device
+class FakeEmbedder:
+    def __init__(self, device="cpu"):
+        self.device = device
+
+
+pl_mod.ASREngine = FakeEngine
+pl_mod.SpeakerEmbedder = FakeEmbedder
+try:
+    cfg_q = Config()
+    cfg_q.asr.model_size, cfg_q.asr.device, cfg_q.asr.compute_type = "small", "cpu", "int8"
+    pq = Pipeline(cfg_q)
+    pq.asr = FakeEngine("small")
+    pq.embedder = FakeEmbedder(device="cuda")  # stale from before a CPU fallback
+    pq._start_worker()
+    pq.reload_asr("small", "int8")
+    check("embedder is rebuilt on the engine's device after reload",
+          pq.embedder is not None and pq.embedder.device == "cpu",
+          f"embedder={getattr(pq.embedder, 'device', None)}")
+    pq.shutdown()
+finally:
+    pl_mod.ASREngine, pl_mod.SpeakerEmbedder = real_engine, real_embedder
+
+# --- scenario R: concurrent stop + remove_external never raises or double-flushes
+import threading  # noqa: E402
+
+for _round in range(30):
+    pt = Pipeline(Config())
+    fmic, floop = FakeTranscriber(), FakeTranscriber()
+    pt.channels = {"mic": {"transcriber": fmic}, "loopback": {"transcriber": floop}}
+    pt.external_channels = {"loopback"}
+    pt.running = True
+    errors = []
+
+    def race(fn):
+        def wrapper():
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001 - recorded, asserted below
+                errors.append(exc)
+        return wrapper
+
+    t1 = threading.Thread(target=race(pt.stop))
+    t2 = threading.Thread(target=race(lambda: pt.remove_external("loopback")))
+    t1.start(); t2.start(); t1.join(); t2.join()
+    if errors or not fmic.flushed or not floop.flushed:
+        check("concurrent stop + remove_external is clean", False,
+              f"round {_round}: errors={errors} mic={fmic.flushed} loop={floop.flushed}")
+        break
+else:
+    check("concurrent stop + remove_external is clean", True)
+
 # --- scenario M: Origin allow-list of the server's access checks
 from backend.server import LABEL_RE, TranscriptServer  # noqa: E402
 

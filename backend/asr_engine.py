@@ -79,9 +79,14 @@ def resolve_device_and_compute(requested_device: str,
 
     if want_gpu:
         supported = set(hw["cuda_compute_types"] or ["int8_float16", "float16", "int8", "float32"])
-        ct = requested_compute if requested_compute in supported else (
-            "int8_float16" if "int8_float16" in supported else "float16"
-        )
+        if requested_compute in supported:
+            ct = requested_compute
+        else:
+            # pick the best type the device ACTUALLY supports: the old code
+            # fell back to "float16" even when fp16 was unsupported, so the
+            # constructor threw and the engine silently ended up on CPU
+            ct = next((c for c in ("int8_float16", "float16", "int8", "float32")
+                       if c in supported), "float32")
         return "cuda", ct, False, None
 
     # CPU mode: float16 / int8_float16 are invalid on CPU
@@ -177,7 +182,8 @@ class ASREngine:
     def _transcribe_single_pass(self, audio: np.ndarray,
                                 initial_prompt: str | None,
                                 beam_size: int,
-                                word_timestamps: bool):
+                                word_timestamps: bool,
+                                forced_language: str | None = None):
         """Auto-detect language AND decode using ONE encoder forward pass.
 
         Standard ``faster_whisper.WhisperModel.transcribe(language=None)`` calls
@@ -206,25 +212,34 @@ class ASREngine:
         detected_lang = top_tok[2:-2]
         detected_prob = float(top_prob)
 
-        # Bilingual ID/EN guard:
-        # 1. Malay ('ms') is frequently confused with Indonesian ('id') on
-        #    compressed meeting speech.
-        # 2. If 'id' wins with low/moderate confidence while 'en' is strong in
-        #    the top-3, decoding with <|id|> causes Whisper to translate
-        #    English phrases into Indonesian ("fried rice" -> "nasi goreng").
-        top3 = {tok[2:-2]: float(prob) for tok, prob in results[:3]}
-        if detected_lang == "ms" and "id" in top3:
-            detected_lang = "id"
-            detected_prob = max(detected_prob, top3["id"])
-        if detected_lang == "id" and detected_prob < 0.78 and top3.get("en", 0.0) >= 0.20:
-            detected_lang = "en"
-            detected_prob = max(detected_prob, top3["en"])
+        if forced_language:
+            # explicit language choice: decode with it verbatim, but keep the
+            # MEASURED detection result for reporting. Reporting a constant
+            # lp of 1.0 (what the standard path does with a forced language)
+            # would blind the phantom filter - noise hallucinations would
+            # read as maximally confident speech and survive every gate.
+            decode_lang = forced_language
+        else:
+            # Bilingual ID/EN guard:
+            # 1. Malay ('ms') is frequently confused with Indonesian ('id') on
+            #    compressed meeting speech.
+            # 2. If 'id' wins with low/moderate confidence while 'en' is strong in
+            #    the top-3, decoding with <|id|> causes Whisper to translate
+            #    English phrases into Indonesian ("fried rice" -> "nasi goreng").
+            top3 = {tok[2:-2]: float(prob) for tok, prob in results[:3]}
+            if detected_lang == "ms" and "id" in top3:
+                detected_lang = "id"
+                detected_prob = max(detected_prob, top3["id"])
+            if detected_lang == "id" and detected_prob < 0.78 and top3.get("en", 0.0) >= 0.20:
+                detected_lang = "en"
+                detected_prob = max(detected_prob, top3["en"])
+            decode_lang = detected_lang
 
         tokenizer = Tokenizer(
             m.hf_tokenizer,
             m.model.is_multilingual,
             task="transcribe",
-            language=detected_lang,
+            language=decode_lang,
         )
         options = TranscriptionOptions(
             beam_size=beam_size,
@@ -272,10 +287,11 @@ class ASREngine:
         used_single_pass = False
         detected_lang = language or "unknown"
         detected_prob = 1.0
-        if language is None and getattr(self.model.model, "is_multilingual", True):
+        if getattr(self.model.model, "is_multilingual", True):
             try:
                 segments, detected_lang, detected_prob = self._transcribe_single_pass(
-                    audio, initial_prompt, eff_beam, word_timestamps
+                    audio, initial_prompt, eff_beam, word_timestamps,
+                    forced_language=language,
                 )
                 used_single_pass = True
             except Exception:
