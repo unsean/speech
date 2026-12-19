@@ -642,11 +642,20 @@ class Pipeline:
         # channel are a stationary-noise signature, not conversation - this
         # also carries the music-phantom case, whose texts recur verbatim
         norm = " ".join(text.lower().strip(".!?, ").split())
+        # high-frequency filler phrases on uncertain decodes: short ambiguous
+        # fragments (boundary edges, VAD blips) make Whisper emit the most
+        # common subtitle phrases in its training data. Both signals weak
+        # means the model itself is unsure it heard the phrase at all
+        is_filler = norm in f.filler_phrases
+        if is_filler and lp < f.filler_max_lp and alp < f.filler_max_alp:
+            return (f"filler-phrase hallucination: {norm!r} "
+                    f"(lp {lp:.2f}, alp {alp:.2f})")
         if len(norm.split()) <= f.repeat_max_words:
             last = self._last_short_final.get(channel)
-            if last and last[1] == norm and time.time() - last[0] < f.repeat_window_seconds:
-                return (f"identical short final repeated within "
-                        f"{f.repeat_window_seconds:.0f}s: {norm!r}")
+            window = (f.filler_repeat_window_seconds if is_filler
+                      else f.repeat_window_seconds)
+            if last and last[1] == norm and time.time() - last[0] < window:
+                return f"identical short final repeated within {window:.0f}s: {norm!r}"
         return None
 
     def _note_final_text(self, channel: str, text: str) -> None:

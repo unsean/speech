@@ -137,6 +137,23 @@ class FilterConfig:
     alp_drop: float = -1.2          # extreme decoder uncertainty
     repeat_window_seconds: float = 30.0  # identical short finals within this window
     repeat_max_words: int = 5            # repeat rule applies to <=N-word texts
+    # high-frequency filler phrases: on short ambiguous audio fragments
+    # (force-commit boundary edges, VAD blips) Whisper falls back to the
+    # most common subtitle phrases in its training data instead of
+    # transcribing. A clearly spoken real "thank you" decodes with lp ~1.0
+    # and confident alp, so only uncertain instances are dropped - measured
+    # phantom fragment: lp 0.46 / alp -1.15, real short speech: lp >= 0.67.
+    filler_phrases: tuple = (
+        "terima kasih", "terimakasih", "terima kasih telah menonton",
+        "thank you", "thank you for watching", "thanks for watching",
+        "thank you so much", "sampai jumpa",
+    )
+    filler_max_lp: float = 0.5      # filler text weak in BOTH signals is dropped
+    filler_max_alp: float = -1.0    # (measured phantom fragment: lp 0.46 / alp -1.15;
+                                    #  documented real compressed 'thank you': 0.54 / -0.94)
+    # filler phrases recur far more often in hallucination loops than in real
+    # conversation, so their repeat memory is much longer than the generic one
+    filler_repeat_window_seconds: float = 90.0
     # below these the transcript is shown but flagged low-confidence in the
     # UI - degraded audio (codec, echo, quiet voice) is kept for recall but
     # visually marked so the reader knows it may be wrong

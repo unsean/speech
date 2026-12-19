@@ -19,6 +19,7 @@ Exit code 0 = all pass.
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -84,6 +85,32 @@ phantoms = [
 for i, (t, lang, lp, alp) in enumerate(phantoms):
     r = drop_reason(t, lang, lp, alp)
     check(f"drop phantom #{i} '{t[:30]}'", r is not None)
+
+# --- filler-phrase guard: uncertain filler fragments drop, confident ones keep
+r = drop_reason("Thank you.", "en", 0.46, -1.15)
+check("uncertain filler fragment dropped", r is not None, f"reason={r}")
+r = drop_reason("Terima kasih.", "id", 0.46, -1.15)
+check("uncertain filler fragment dropped (id)", r is not None, f"reason={r}")
+r = drop_reason("Thank you.", "en", 0.99, -0.20)
+check("confident thank-you kept", r is None, f"reason={r}")
+r = drop_reason("Terima kasih banyak atas waktunya.", "id", 0.5, -1.1)
+check("longer sentence containing filler words unaffected by filler rule",
+      r is None or "filler" not in r, f"reason={r}")
+
+# filler repeat memory is longer than the generic one: 40s apart still drops
+pipeF = Pipeline(Config())
+r1 = pipeF._hallucination_reason(
+    {"text": "Terima kasih.", "language": "id",
+     "language_probability": 0.62, "avg_logprob": -0.63}, CH)
+check("first confident-ish filler kept", r1 is None, f"reason={r1}")
+if r1 is None:
+    pipeF._note_final_text(CH, "Terima kasih.")
+pipeF._last_short_final[CH] = (time.time() - 40, "terima kasih")  # 40s ago
+r2 = pipeF._hallucination_reason(
+    {"text": "Terima kasih.", "language": "id",
+     "language_probability": 0.62, "avg_logprob": -0.63}, CH)
+check("filler repeat within 90s dropped even past the generic 30s window",
+      r2 is not None, f"reason={r2}")
 
 # --- looping phantom (music): first passes, verbatim repeat within 30s drops
 pipe2 = Pipeline(Config())
@@ -506,6 +533,23 @@ for _round in range(30):
         break
 else:
     check("concurrent stop + remove_external is clean", True)
+
+# --- scenario S: force-commit cuts land in the quiet dip, not mid-vowel
+from backend.streaming_asr import SAMPLE_RATE, StreamingTranscriber  # noqa: E402
+
+tr = StreamingTranscriber(channel="t", cfg=Config().asr,
+                          emit=lambda evt: None, enqueue_job=lambda job: None)
+rng = np.random.default_rng(0)
+loud1 = (rng.standard_normal(int(1.2 * SAMPLE_RATE)) * 0.3).astype(np.float32)
+quiet = (rng.standard_normal(int(0.4 * SAMPLE_RATE)) * 0.003).astype(np.float32)
+loud2 = (rng.standard_normal(int(1.0 * SAMPLE_RATE)) * 0.3).astype(np.float32)
+tr.ring.append(np.concatenate([loud1, quiet, loud2]))
+tr.segment_start_sample = 0
+cut = tr._low_energy_cut(tr.ring.abs_pos)
+cut_s = cut / SAMPLE_RATE
+# quiet zone spans 1.2s-1.6s; the cut must land inside it, not in loud audio
+check("force-commit cut lands inside the quiet dip",
+      1.15 < cut_s < 1.65, f"cut at {cut_s:.2f}s (dip is 1.2-1.6s)")
 
 # --- scenario M: Origin allow-list of the server's access checks
 from backend.server import LABEL_RE, TranscriptServer  # noqa: E402

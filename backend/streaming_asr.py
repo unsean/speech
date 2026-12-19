@@ -231,9 +231,35 @@ class StreamingTranscriber:
         now = self.ring.abs_pos
         length_s = (now - self.segment_start_sample) / SAMPLE_RATE
         if length_s >= self.cfg.force_commit_seconds:
-            # close the sub-segment at current position, reopen immediately
-            self._end_segment(now)
-            self._begin_segment(now)
+            # close the sub-segment at the quietest nearby point, reopen
+            # immediately
+            cut = self._low_energy_cut(now)
+            self._end_segment(cut)
+            self._begin_segment(cut)
+
+    def _low_energy_cut(self, now: int) -> int:
+        """Cut continuous speech at the quietest nearby point rather than an
+        arbitrary one. Even non-stop talkers leave 100-300 ms energy dips
+        between words; cutting mid-vowel hands Whisper a broken phoneme at
+        both edges of the boundary, which garbles the boundary words and
+        invites hallucinated filler phrases ('terima kasih' / 'thank you for
+        watching') on the fragmentary audio."""
+        scan_start = max(self.segment_start_sample + SAMPLE_RATE,
+                         now - int(1.5 * SAMPLE_RATE))
+        audio = self.ring.fetch(scan_start, now)
+        win = int(0.025 * SAMPLE_RATE)   # 25 ms windows
+        hop = int(0.010 * SAMPLE_RATE)   # 10 ms hop
+        if len(audio) < win + hop:
+            return now
+        frames = np.lib.stride_tricks.sliding_window_view(audio, win)[::hop]
+        if len(frames) < 2:
+            return now
+        rms = np.sqrt((frames ** 2).mean(axis=1))
+        best = int(np.argmin(rms))
+        cut = scan_start + best * hop + win // 2
+        # never cut inside the first second of the segment (zero-length
+        # finals) nor ahead of the stream
+        return max(self.segment_start_sample + SAMPLE_RATE, min(cut, now))
 
     def _maybe_progressive(self) -> None:
         if self.pending_jobs > 0:

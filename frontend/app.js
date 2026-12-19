@@ -201,7 +201,10 @@ function setUi(next) {
     txt.textContent = "Loading models…";
   } else if (next === "idle") {
     txt.textContent = "Start listening";
-    $("empty-state")?.classList.remove("hidden");
+    // the hero belongs to an EMPTY transcript only - after a stop the rows
+    // of the session are still on screen and the two must not overlap
+    const hasRows = !!document.querySelector("#transcript .seg.final");
+    $("empty-state")?.classList.toggle("hidden", hasRows);
   } else if (next === "starting") {
     btn.disabled = true;
     btn.classList.add("starting");
