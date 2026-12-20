@@ -88,6 +88,13 @@ def simulate(pipeline: Pipeline, audio: np.ndarray, block_ms: int = 100,
             if lag > 0:
                 time.sleep(min(lag, 0.05))
 
+    # end of stream: close any open utterance, exactly as capture-stop does
+    # live - otherwise clips that end mid-speech (no trailing silence) lose
+    # their final utterance and the measurement invents deletions the live
+    # system never produces
+    for ch in pipeline.channels.values():
+        ch["transcriber"].flush()
+
     # drain: wait until all in-flight jobs finished
     deadline = time.time() + 60
     while time.time() < deadline:

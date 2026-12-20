@@ -13,15 +13,48 @@ per device. Blocks are converted to mono float32 and resampled to 16 kHz
 
 from __future__ import annotations
 
+import json
 import queue
+import subprocess
+import sys
 import threading
 import time
 from fractions import Fraction
+from pathlib import Path
 
 import numpy as np
 from scipy.signal import resample_poly
 
 TARGET_RATE = 16000
+MIN_PROCESS_LOOPBACK_BUILD = 20348
+PROCESS_LOOPBACK_EXE = Path(__file__).resolve().parent / "bin" / "ProcessLoopback.exe"
+
+
+def supports_process_loopback() -> tuple[bool, int]:
+    """Return (supported, windows_build). Requires Windows 10 build 20348+ / Win 11."""
+    if sys.platform != "win32":
+        return False, 0
+    build = int(getattr(sys.getwindowsversion(), "build", 0))
+    return (build >= MIN_PROCESS_LOOPBACK_BUILD and PROCESS_LOOPBACK_EXE.is_file()), build
+
+
+def list_audio_sessions() -> dict:
+    """List processes with active/inactive audio render sessions on Windows."""
+    supported, build = supports_process_loopback()
+    if not supported:
+        return {"supported": False, "build": build, "sessions": []}
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [str(PROCESS_LOOPBACK_EXE), "--list"],
+            capture_output=True, text=True, timeout=3, creationflags=flags,
+        )
+        sessions = json.loads(res.stdout.strip() or "[]") if res.returncode == 0 else []
+        # sort active sessions first, then alphabetically
+        sessions.sort(key=lambda s: (not s.get("active", False), (s.get("name") or "").lower()))
+        return {"supported": True, "build": build, "sessions": sessions}
+    except Exception:
+        return {"supported": True, "build": build, "sessions": []}
 
 
 def list_devices() -> list[dict]:
@@ -311,6 +344,93 @@ def find_mic_device_sd() -> dict | None:
     return None
 
 
+class ProcessCaptureSource(threading.Thread):
+    """Per-process WASAPI loopback via ProcessLoopback.exe (Win10 20348+ / Win11).
+
+    Emits 16 kHz mono float32 blocks at block_ms cadence, fabricating silence
+    when the target process produces no audio so VAD closes utterances on time.
+    """
+
+    def __init__(self, pid: int, name: str, kind: str, callback, block_ms: int = 100):
+        super().__init__(daemon=True, name=f"capture-{kind}-pid{pid}")
+        self.pid = int(pid)
+        self.device = {"name": f"{name} (PID {self.pid})", "index": self.pid}
+        self.rate = TARGET_RATE
+        self.kind = kind
+        self.callback = callback
+        self.block_ms = block_ms
+        self._stop_event = threading.Event()
+        self.error: str | None = None
+        self._proc: subprocess.Popen | None = None
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def run(self) -> None:
+        block_samples = int(TARGET_RATE * self.block_ms / 1000)
+        block_bytes = block_samples * 4  # float32 mono
+        block_seconds = self.block_ms / 1000.0
+        q: queue.Queue[bytes | None] = queue.Queue()
+
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._proc = subprocess.Popen(
+                [str(PROCESS_LOOPBACK_EXE), str(self.pid)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+                creationflags=flags,
+            )
+
+            def reader():
+                buf = b""
+                try:
+                    while not self._stop_event.is_set() and self._proc.stdout:
+                        chunk = self._proc.stdout.read(block_bytes)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while len(buf) >= block_bytes:
+                            q.put(buf[:block_bytes])
+                            buf = buf[block_bytes:]
+                finally:
+                    q.put(None)
+
+            t = threading.Thread(target=reader, daemon=True)
+            t.start()
+
+            last_emit = time.time()
+            while not self._stop_event.is_set():
+                try:
+                    item = q.get(timeout=0.02)
+                except queue.Empty:
+                    now = time.time()
+                    if now - last_emit >= block_seconds:
+                        self.callback(np.zeros(block_samples, dtype=np.float32), now)
+                        last_emit = now
+                    continue
+                if item is None:
+                    if not self._stop_event.is_set() and self._proc.stderr:
+                        err = self._proc.stderr.read().decode(errors="ignore").strip()
+                        if err:
+                            self.error = err
+                    break
+                now = time.time()
+                last_emit = now
+                pcm = np.frombuffer(item, dtype=np.float32).copy()
+                self.callback(pcm, now)
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.stop()
+
+
 class CaptureManager:
     """Owns the capture sources; exposes device probing helpers."""
 
@@ -364,6 +484,7 @@ class CaptureManager:
 
         names = {"mic": mic_dev["name"] if mic_dev else None,
                  "loopback": loopback_dev["name"] if loopback_dev else None}
+        fallback = None
 
         for kind in kinds:
             if kind == "mic":
@@ -374,14 +495,25 @@ class CaptureManager:
                                        mic_dev["rate"], mic_dev["channels"],
                                        kind, callback_for(kind), block_ms)
             else:
-                if loopback_dev is None:
-                    errors[kind] = "no loopback device found"
-                    continue
-                src = CaptureSource(loopback_dev, kind, callback_for(kind), block_ms)
+                pid = (device_overrides or {}).get("loopback_pid")
+                if pid is not None:
+                    supported, build = supports_process_loopback()
+                    if supported:
+                        proc_name = (device_overrides or {}).get("loopback_proc_name") or "App"
+                        src = ProcessCaptureSource(int(pid), proc_name, kind, callback_for(kind), block_ms)
+                        names["loopback"] = src.device["name"]
+                    else:
+                        fallback = f"Per-app audio requires Windows 10 build {MIN_PROCESS_LOOPBACK_BUILD}+ (current: {build}); fell back to Entire System"
+                        pid = None
+                if pid is None:
+                    if loopback_dev is None:
+                        errors[kind] = "no loopback device found"
+                        continue
+                    src = CaptureSource(loopback_dev, kind, callback_for(kind), block_ms)
             self.sources[kind] = src
             src.start()
             started.append(kind)
-        return {"started": started, "errors": errors, "devices": names}
+        return {"started": started, "errors": errors, "devices": names, "fallback": fallback}
 
     def stop_all(self) -> None:
         for src in self.sources.values():

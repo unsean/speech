@@ -46,3 +46,13 @@ un_server.py' -WindowStyle Hidden -RedirectStandardOutput server.log -RedirectSt
   for experiments, not inline constants.
 - Terminal encoding on this Windows box is cp1252 — write Unicode output
   to files, don't print it, in scripts that emit non-ASCII text.
+
+## API access + native helper
+- Every POST route and `/api/audio-sessions` needs the `X-CSRF-Token` header;
+  the token is in `<meta name="csrf-token">` of `/` and changes on each
+  backend start (see `post()` in `scripts/test_ws_level.py`).
+- `/ws/audio/{channel}` needs `?token=` = the `audio_token` that `/api/start`
+  returns for `external_channels`.
+- Rebuild `backend/bin/ProcessLoopback.exe` after editing
+  `backend/process_loopback.cs` (run inside `backend/`; csc is C# 5):
+  `MSYS_NO_PATHCONV=1 /c/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe /nologo /optimize+ /platform:x64 /out:bin/ProcessLoopback.exe process_loopback.cs`

@@ -36,10 +36,7 @@ class SpeakerEmbedder:
     """ECAPA-TDNN embedding extractor (GPU if available)."""
 
     def __init__(self, device: str = "cuda"):
-        try:
-            from speechbrain.inference.speaker import EncoderClassifier
-        except ImportError:  # older speechbrain layout
-            from speechbrain.pretrained import EncoderClassifier
+        from speechbrain.inference.speaker import EncoderClassifier
         import torch
 
         if device == "cuda" and not torch.cuda.is_available():
@@ -187,6 +184,29 @@ class OnlineSpeakerClusterer:
             return self._assign_locked(embedding, duration_seconds,
                                        fallback_label, can_shape)
 
+    @staticmethod
+    def _cluster_sim(embedding: np.ndarray, spk: dict) -> tuple[float, int]:
+        """Return (max_cosine_sim, best_centroid_index) across a speaker's exemplars."""
+        centroids = spk.get("centroids")
+        if not centroids:
+            return float(np.dot(embedding, spk["centroid"])), 0
+        best_i, best_s = 0, -1.0
+        for i, c in enumerate(centroids):
+            s = float(np.dot(embedding, c))
+            if s > best_s:
+                best_s = s
+                best_i = i
+        return best_s, best_i
+
+    def _update_centroid(self, spk: dict, embedding: np.ndarray, idx: int = 0) -> None:
+        centroids = spk.setdefault("centroids", [spk["centroid"]])
+        updated = self.momentum * centroids[idx] + (1 - self.momentum) * embedding
+        norm = float(np.linalg.norm(updated))
+        if norm > 0:
+            updated = updated / norm
+        centroids[idx] = updated
+        spk["centroid"] = centroids[0]
+
     def _assign_locked(self, embedding, duration_seconds, fallback_label,
                        can_shape):
         import time as _time
@@ -196,11 +216,11 @@ class OnlineSpeakerClusterer:
         # or heavily degraded utterance must not bend cluster geometry
         confident = duration_seconds >= self.confirm_seconds and can_shape
 
-        best_label, best_sim = None, -1.0
+        best_label, best_sim, best_idx = None, -1.0, 0
         for label, spk in self.speakers.items():
-            sim = float(np.dot(embedding, spk["centroid"]))
+            sim, idx = self._cluster_sim(embedding, spk)
             if sim > best_sim:
-                best_label, best_sim = label, sim
+                best_label, best_sim, best_idx = label, sim, idx
 
         # ---- case 1: confident join of an existing speaker
         if best_label is not None and best_sim >= self.threshold:
@@ -208,9 +228,7 @@ class OnlineSpeakerClusterer:
                 spk = self.speakers[best_label]
                 spk["count"] += 1
                 if confident:
-                    spk["centroid"] = (self.momentum * spk["centroid"]
-                                       + (1 - self.momentum) * embedding)
-                    spk["centroid"] /= np.linalg.norm(spk["centroid"])
+                    self._update_centroid(spk, embedding, best_idx)
             self.decision_log.append({"label": best_label, "sim": best_sim,
                                       "decision": "join" if reliable else "join_short"})
             return best_label, best_sim
@@ -240,10 +258,15 @@ class OnlineSpeakerClusterer:
         self.pending = [p for p in self.pending
                         if now - p["time"] <= self.pending_ttl]
         if confident:
-            for slot in self.pending:
+            for idx, slot in enumerate(self.pending):
                 sim = float(np.dot(embedding, slot["emb"]))
                 if sim >= self.threshold:
-                    self.pending.remove(slot)
+                    # delete by index, never list.remove(): equality-scanning
+                    # a list of dicts that hold numpy arrays raises
+                    # "truth value of an array is ambiguous" as soon as an
+                    # earlier slot is compared, and the crash kills the
+                    # finalization of the segment being processed
+                    del self.pending[idx]
                     # two sightings of one voice - but do NOT clone an
                     # existing speaker: when the pair still weak-matches a
                     # centroid above clone_reject_sim, these are embeddings
@@ -253,9 +276,7 @@ class OnlineSpeakerClusterer:
                     # matched each other but not the existing centroid.
                     if best_label is not None and best_sim >= self.clone_reject_sim:
                         spk = self.speakers[best_label]
-                        spk["centroid"] = (self.momentum * spk["centroid"]
-                                           + (1 - self.momentum) * embedding)
-                        spk["centroid"] /= np.linalg.norm(spk["centroid"])
+                        self._update_centroid(spk, embedding, best_idx)
                         spk["count"] += 1
                         self.decision_log.append(
                             {"label": best_label, "sim": best_sim,
@@ -297,12 +318,74 @@ class OnlineSpeakerClusterer:
         if best_label is not None and best_sim >= self.weak_threshold:
             if confident and best_sim >= self.drift_update_sim:
                 spk = self.speakers[best_label]
-                spk["centroid"] = (self.momentum * spk["centroid"]
-                                   + (1 - self.momentum) * embedding)
-                spk["centroid"] /= np.linalg.norm(spk["centroid"])
+                self._update_centroid(spk, embedding, best_idx)
                 spk["count"] += 1
             return best_label, best_sim
         return (fallback_label or best_label or "UNKNOWN"), best_sim
+
+    # exemplars kept per speaker after a merge
+    MAX_CENTROIDS = 6
+
+    @classmethod
+    def _reduce_centroids(cls, centroids: list) -> list:
+        """Shrink to MAX_CENTROIDS by repeatedly averaging the closest pair.
+        Near-duplicates collapse first, so every distinct voice in the list
+        keeps an exemplar - truncating instead silently forgot whichever
+        voice was appended last."""
+        out = [c.copy() for c in centroids]
+        while len(out) > cls.MAX_CENTROIDS:
+            best, bi, bj = -2.0, 0, 1
+            for i in range(len(out)):
+                for j in range(i + 1, len(out)):
+                    s = float(np.dot(out[i], out[j]))
+                    if s > best:
+                        best, bi, bj = s, i, j
+            merged = out[bi] + out[bj]
+            norm = float(np.linalg.norm(merged))
+            if norm > 0:
+                merged = merged / norm
+            out[bi] = merged
+            del out[bj]
+        return out
+
+    def labels(self) -> list[str]:
+        with self._lock:
+            return list(self.speakers)
+
+    def merge(self, source_label: str, target_label: str) -> bool:
+        """Merge source_label's centroids into target_label so future utterances
+        from either voice cluster together. Returns True if centroids merged."""
+        if not source_label or not target_label or source_label == target_label:
+            return False
+        with self._lock:
+            self.pending.clear()
+            src = self.speakers.get(source_label)
+            tgt = self.speakers.get(target_label)
+            if src is None:
+                return False
+            if tgt is None:
+                # a target without a cluster (centroids were reset, or the
+                # label only exists in the transcript) takes over the source
+                # cluster - leaving it in place would bring the voice back
+                # under the label the user just merged away
+                self.speakers[target_label] = self.speakers.pop(source_label)
+                return True
+            tgt_list = list(tgt.get("centroids") or [tgt["centroid"]])
+            src_list = list(src.get("centroids") or [src["centroid"]])
+            tgt["centroids"] = self._reduce_centroids(tgt_list + src_list)
+            tgt["centroid"] = tgt["centroids"][0]
+            tgt["count"] += src["count"]
+            del self.speakers[source_label]
+            return True
+
+    def delete(self, label: str) -> bool:
+        """Forget one speaker's voice profile. Returns True if a cluster
+        existed (UNKNOWN has none - it is the unattributed bucket, not a
+        voice). If the person keeps talking afterwards they enroll as a
+        fresh speaker, which is the intended 'forget this voice' semantic."""
+        with self._lock:
+            self.pending.clear()
+            return self.speakers.pop(label, None) is not None
 
     def reset(self, restart_numbering: bool = True) -> None:
         """Clear all speaker knowledge. Numbering restarts only for a new

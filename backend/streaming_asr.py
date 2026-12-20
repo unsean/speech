@@ -97,6 +97,7 @@ class ASRJob:
     segment_start_wallclock: float
     segment_end_wallclock: float
     extract_embedding: bool = False
+    word_timestamps: bool = False
     cancelled: bool = False
     beam_size: int | None = None   # None -> engine default
     # back-reference to the owning transcriber: results must route to the
@@ -123,12 +124,14 @@ class StreamingTranscriber:
     """
 
     def __init__(self, channel: str, cfg, emit, enqueue_job,
-                 extract_embeddings: bool = True):
+                 extract_embeddings: bool = True,
+                 can_enqueue_progressive=None):
         self.extract_embeddings = extract_embeddings
         self.channel = channel
         self.cfg = cfg                       # ASRConfig
         self.emit = emit                     # callback(TranscriptEvent)
         self.enqueue_job = enqueue_job       # callback(ASRJob)
+        self.can_enqueue_progressive = can_enqueue_progressive
         self.lock = threading.Lock()
 
         self.ring = RingAudio(capacity_seconds=cfg.window_max_seconds + 25.0)
@@ -228,17 +231,45 @@ class StreamingTranscriber:
         now = self.ring.abs_pos
         length_s = (now - self.segment_start_sample) / SAMPLE_RATE
         if length_s >= self.cfg.force_commit_seconds:
-            # close the sub-segment at current position, reopen immediately
-            self._end_segment(now)
-            self._begin_segment(now)
+            # close the sub-segment at the quietest nearby point, reopen
+            # immediately
+            cut = self._low_energy_cut(now)
+            self._end_segment(cut)
+            self._begin_segment(cut)
+
+    def _low_energy_cut(self, now: int) -> int:
+        """Cut continuous speech at the quietest nearby point rather than an
+        arbitrary one. Even non-stop talkers leave 100-300 ms energy dips
+        between words; cutting mid-vowel hands Whisper a broken phoneme at
+        both edges of the boundary, which garbles the boundary words and
+        invites hallucinated filler phrases ('terima kasih' / 'thank you for
+        watching') on the fragmentary audio."""
+        scan_start = max(self.segment_start_sample + SAMPLE_RATE,
+                         now - int(1.5 * SAMPLE_RATE))
+        audio = self.ring.fetch(scan_start, now)
+        win = int(0.025 * SAMPLE_RATE)   # 25 ms windows
+        hop = int(0.010 * SAMPLE_RATE)   # 10 ms hop
+        if len(audio) < win + hop:
+            return now
+        frames = np.lib.stride_tricks.sliding_window_view(audio, win)[::hop]
+        if len(frames) < 2:
+            return now
+        rms = np.sqrt((frames ** 2).mean(axis=1))
+        best = int(np.argmin(rms))
+        cut = scan_start + best * hop + win // 2
+        # never cut inside the first second of the segment (zero-length
+        # finals) nor ahead of the stream
+        return max(self.segment_start_sample + SAMPLE_RATE, min(cut, now))
 
     def _maybe_progressive(self) -> None:
         if self.pending_jobs > 0:
             return
+        if self.can_enqueue_progressive is not None and not self.can_enqueue_progressive():
+            return
         now = self.ring.abs_pos
         new_samples = now - self.last_job_end_sample
         total = now - self.segment_start_sample
-        if total < int(0.8 * SAMPLE_RATE):
+        if total < int(self.cfg.first_pass_seconds * SAMPLE_RATE):
             return
         # the first pass of an utterance uses a shorter trigger so the user
         # sees text within ~1s of speech onset; later passes use the
@@ -268,16 +299,23 @@ class StreamingTranscriber:
 
     def _enqueue(self, kind: str, audio: np.ndarray, end_sample: int,
                  extract_embedding: bool = False) -> None:
+        prompt = self._compose_prompt()
+        if len(audio) < int(self.cfg.prompt_min_audio_seconds * SAMPLE_RATE):
+            # short fragment: the mostly-English priming prompt would dominate
+            # the decoder and flip weak-evidence audio into hallucinated
+            # English filler (see ASRConfig.prompt_min_audio_seconds)
+            prompt = None
         job = ASRJob(
             segment_id=self.segment_id,
             channel=self.channel,
             kind=kind,
             audio=audio,
-            prompt=self._compose_prompt(),
+            prompt=prompt,
             enqueued_wallclock=time.time(),
             segment_start_wallclock=self._wallclock_at(self.segment_start_sample),
             segment_end_wallclock=self._wallclock_at(end_sample),
             extract_embedding=extract_embedding,
+            word_timestamps=(kind == "final" and extract_embedding),
         )
         if kind == "final" and self._inflight_progressive is not None:
             # the final pass supersedes any in-flight interim hypothesis;

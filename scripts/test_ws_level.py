@@ -3,6 +3,16 @@ import asyncio, json, sys
 import websockets
 import urllib.request
 
+def post(path):
+    # POST routes require the token the server embeds in its page
+    import re
+    html = urllib.request.urlopen("http://127.0.0.1:8765/", timeout=10).read().decode()
+    token = re.search(r'name="csrf-token" content="([^"]+)"', html).group(1)
+    return urllib.request.urlopen(
+        urllib.request.Request("http://127.0.0.1:8765" + path, method="POST",
+                               headers={"X-CSRF-Token": token}),
+        timeout=10).read().decode()
+
 async def main():
     counts = {"level_mic": 0, "level_loopback": 0, "partial": 0, "final": 0, "state": 0}
     levels_seen = {"mic": [], "loopback": []}
@@ -33,10 +43,7 @@ async def main():
     async def player():
         await asyncio.sleep(2)
         # start loopback-only capture
-        r = await asyncio.to_thread(
-            lambda: urllib.request.urlopen(
-                urllib.request.Request("http://127.0.0.1:8765/api/start?kinds=loopback", method="POST"),
-                timeout=10).read().decode())
+        r = await asyncio.to_thread(post, "/api/start?kinds=loopback")
         print("start:", r)
         await asyncio.sleep(1)
         # play audio through speakers -> loopback captures it
@@ -46,10 +53,7 @@ async def main():
         ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         await asyncio.sleep(14)
         proc.terminate()
-        await asyncio.to_thread(
-            lambda: urllib.request.urlopen(
-                urllib.request.Request("http://127.0.0.1:8765/api/stop", method="POST"),
-                timeout=10).read())
+        await asyncio.to_thread(post, "/api/stop")
         await asyncio.sleep(1)
         done.set()
 

@@ -13,17 +13,32 @@ from __future__ import annotations
 import itertools
 import queue
 import threading
+import time
 
 from .streaming_asr import ASRJob
 
 
 class InferenceWorker(threading.Thread):
-    def __init__(self, asr_engine, embedder, on_result, language: str | None = None):
+    def __init__(self, asr_engine, embedder, on_result, language: str | None = None,
+                 diarization_cfg=None, max_queue_lag_seconds: float = 20.0):
         super().__init__(daemon=True, name="inference-worker")
         self.asr = asr_engine
         self.embedder = embedder
         self.on_result = on_result      # callback(job, result)
         self.language = language        # None -> auto-detect (bilingual)
+        self.max_queue_lag_seconds = max_queue_lag_seconds
+        self.speaker_change_enabled = (
+            getattr(diarization_cfg, "speaker_change_enabled", True)
+            if diarization_cfg is not None else True
+        )
+        self.speaker_change_min_seconds = (
+            getattr(diarization_cfg, "speaker_change_min_seconds", 6.0)
+            if diarization_cfg is not None else 6.0
+        )
+        self.speaker_change_verify_passes = (
+            getattr(diarization_cfg, "speaker_change_verify_passes", 2)
+            if diarization_cfg is not None else 2
+        )
         # priority queue: finals (prio 0) jump ahead of queued progressive
         # passes (prio 1). A progressive draft is throwaway work - letting it
         # delay the authoritative final transcript directly inflated the
@@ -33,11 +48,46 @@ class InferenceWorker(threading.Thread):
         self.jobs: queue.PriorityQueue = queue.PriorityQueue()
         self._seq = itertools.count()
         self._stop_event = threading.Event()
+        self._draining = False
         self.jobs_processed = 0
+        self.jobs_dropped_stale = 0
+
+    @property
+    def queue_depth(self) -> int:
+        return self.jobs.qsize()
 
     def submit(self, job: ASRJob) -> None:
         prio = 0 if job.kind == "final" else 1
         self.jobs.put((prio, next(self._seq), job))
+
+    def _live_pending(self) -> int:
+        """Queued jobs that will still do work. Cancelled drafts sit in the
+        queue until the loop pops them, so qsize() overstates the backlog -
+        counting them made a lone final look like it had newer work behind
+        it and get dropped as stale."""
+        with self.jobs.mutex:
+            return sum(1 for _, _, j in self.jobs.queue
+                       if j is not None and not j.cancelled)
+
+    def drain(self, timeout: float = 30.0) -> bool:
+        """Block until the queue is empty and nothing is in flight: every
+        queued final is transcribed, queued progressive drafts are discarded.
+        Call before stop() so speech that was already captured still reaches
+        the transcript. Returns False on timeout or when the thread is dead."""
+        if not self.is_alive():
+            return False
+        self._draining = True
+        try:
+            deadline = time.time() + timeout
+            with self.jobs.all_tasks_done:
+                while self.jobs.unfinished_tasks:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        return False
+                    self.jobs.all_tasks_done.wait(remaining)
+            return True
+        finally:
+            self._draining = False
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -84,7 +134,9 @@ class InferenceWorker(threading.Thread):
                                      merge_short_subsegments)
 
         dur = len(audio) / 16000.0
-        if dur < self.ANALYSIS_MIN_SECONDS or self.embedder is None:
+        if (not self.speaker_change_enabled
+                or dur < self.speaker_change_min_seconds
+                or self.embedder is None):
             return None
         win_offsets = sliding_windows(len(audio))
         windows = [audio[s:e] for s, e in win_offsets]
@@ -137,7 +189,7 @@ class InferenceWorker(threading.Thread):
         # embeddings that can fake a change even for one continuous voice -
         # but long exact-slice embeddings average content out, so same-voice
         # sides score high and the false boundary is dropped.
-        for _ in range(4):  # verification passes; normally resolves in one
+        for _ in range(self.speaker_change_verify_passes):
             times = [(0.0, boundaries[0])]
             for i in range(1, len(boundaries)):
                 times.append((boundaries[i - 1], boundaries[i]))
@@ -214,23 +266,53 @@ class InferenceWorker(threading.Thread):
         while not self._stop_event.is_set():
             _, _, job = self.jobs.get()
             if job is None:
+                self.jobs.task_done()
                 break
             try:
                 if job.cancelled:
                     self.on_result(job, None)
                     continue
-                result = self.asr.transcribe(job.audio, language=self.language,
-                                             initial_prompt=job.prompt,
-                                             beam_size=job.beam_size)
-                if job.extract_embedding and self.embedder is not None:
+                pending = self._live_pending()
+                # Drop stale progressive partials if newer work is already
+                # queued, and every draft while draining for a model switch
+                if job.kind == "progressive" and (pending > 0 or self._draining):
+                    job.cancelled = True
+                    self.on_result(job, None)
+                    continue
+
+                queue_lag = time.time() - job.enqueued_wallclock
+                # Hard stale-backlog drop: if inference fell far behind live
+                # audio (e.g. CPU mode with a large model) and newer jobs are
+                # waiting, drop stale queued finals rather than compounding lag.
+                if (job.kind == "final"
+                        and pending > 0
+                        and not self._draining
+                        and queue_lag > self.max_queue_lag_seconds):
+                    self.jobs_dropped_stale += 1
+                    print(f"[worker] dropped stale final (lag={queue_lag:.1f}s, "
+                          f"q={pending})", flush=True)
+                    self.on_result(job, None)
+                    continue
+
+                under_backlog = pending >= 2 or queue_lag > 5.0
+                severe_backlog = pending >= 3 or queue_lag > 12.0
+
+                result = self.asr.transcribe(
+                    job.audio,
+                    language=self.language,
+                    initial_prompt=job.prompt,
+                    beam_size=(1 if severe_backlog else job.beam_size),
+                    word_timestamps=(False if under_backlog else job.word_timestamps),
+                )
+                if job.extract_embedding and self.embedder is not None and not severe_backlog:
                     result.embedding = self.embedder.embed(
                         self._voiced_region(job.audio))
-                    # speaker-change analysis for long utterances: one VAD
-                    # segment can contain several speakers when turns change
-                    # without a silence gap. All GPU work stays on this
-                    # thread - sliding windows and exact subsegment slices
-                    # are each extracted as one batched forward pass.
-                    result.subsegments = self._analyze_speaker_changes(job.audio)
+                    # speaker-change analysis for long utterances: skip under
+                    # backlog so the worker catches up to live audio first.
+                    result.subsegments = (
+                        None if under_backlog
+                        else self._analyze_speaker_changes(job.audio)
+                    )
                 else:
                     result.embedding = None
                     result.subsegments = None
@@ -242,3 +324,5 @@ class InferenceWorker(threading.Thread):
                 traceback.print_exc()
                 err = type("Err", (), {"text": "", "error": str(exc)})
                 self.on_result(job, None)
+            finally:
+                self.jobs.task_done()

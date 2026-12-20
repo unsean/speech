@@ -7,6 +7,32 @@
 
 const $ = (id) => document.getElementById(id);
 
+// ---------------------------------------------------------------- api
+// state-changing routes require the CSRF token the server embeds in the
+// page. A restarted backend issues a new one, so a 403 re-reads it once.
+let csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
+
+async function refreshCsrf() {
+  try {
+    const html = await (await window.fetch("/", { cache: "no-store" })).text();
+    const m = html.match(/name="csrf-token" content="([^"]+)"/);
+    if (m) csrfToken = m[1];
+  } catch (_) {}
+}
+
+async function api(url, opts = {}) {
+  const send = () => window.fetch(url, {
+    ...opts,
+    headers: { ...(opts.headers || {}), "X-CSRF-Token": csrfToken },
+  });
+  let res = await send();
+  if (res.status === 403) {
+    await refreshCsrf();
+    res = await send();
+  }
+  return res;
+}
+
 // ---------------------------------------------------------------- state
 const state = {
   ws: null,
@@ -21,6 +47,11 @@ const state = {
   userScrolledUp: false,
   latencySamples: [],
   activePartials: {},     // channel+utterance -> element being updated
+  loopbackMode: "system", // system | tab | window
+  liveChannels: new Set(), // channels the current session actually started
+  browserAudio: null,     // { stream, ctx, proc, ws } when using browser picker
+  hardware: null,         // latest /api/hardware snapshot
+  hwSwitching: false,
 };
 
 const WAVE_BARS = 48;
@@ -85,8 +116,67 @@ function setConn(connected, label) {
 }
 
 function setModelStatus(text, ok) {
-  $("model-text").textContent = text;
+  $("model-text").textContent = text ? "· " + text : "";
   $("pill-model").className = "pill" + (ok ? " ok" : "");
+  const sel = $("model-select");
+  if (sel) sel.disabled = !ok || state.ui === "listening" || state.ui === "starting";
+}
+
+function syncModelSelect(modelSize, computeType) {
+  const sel = $("model-select");
+  if (!sel || !modelSize) return;
+  const val = `${modelSize}|${computeType || "int8_float16"}`;
+  const opts = Array.from(sel.options);
+  if (opts.some(o => o.value === val)) {
+    sel.value = val;
+    return;
+  }
+  // On CPU mode compute_type is 'int8'; match the model_size entry cleanly
+  const byModel = opts.find(o => o.value.startsWith(modelSize + "|"));
+  if (byModel) sel.value = byModel.value;
+}
+
+function updateHardwareUi(hw, switching = false) {
+  const toggle = $("toggle-gpu");
+  const badge = $("hw-status-badge");
+  const detail = $("hw-device-detail");
+  if (!toggle || !badge || !detail) return;
+
+  state.hwSwitching = Boolean(switching);
+  if (hw) state.hardware = hw;
+  const info = state.hardware;
+
+  if (switching) {
+    badge.className = "hw-badge switching";
+    badge.textContent = "Switching…";
+    toggle.disabled = true;
+    detail.textContent = "Reloading STT & speaker models on target device…";
+    return;
+  }
+
+  if (!info) return;
+  const useGpu = info.provider === "cuda";
+  toggle.checked = useGpu;
+  toggle.disabled = !state.modelsReady || state.ui === "listening" || state.ui === "starting";
+
+  try { localStorage.setItem("asr_use_gpu", useGpu ? "1" : "0"); } catch (_) {}
+
+  if (info.fallback) {
+    badge.className = "hw-badge warn";
+    badge.textContent = "CPU Fallback";
+    detail.textContent = info.fallback_reason || "No compatible GPU detected — running on CPU (int8)";
+  } else if (useGpu) {
+    badge.className = "hw-badge gpu";
+    badge.textContent = "GPU: CUDA Active";
+    const vram = info.vram_mb ? ` (${(info.vram_mb / 1024).toFixed(1)} GB)` : "";
+    detail.textContent = `${info.gpu_name || "CUDA GPU"}${vram} · ${info.compute_type || "int8_float16"}`;
+  } else {
+    badge.className = "hw-badge cpu";
+    badge.textContent = "CPU Mode";
+    const threads = info.cpu_threads || 4;
+    detail.textContent = `${threads}-thread CPU · ${info.compute_type || "int8"}` +
+      (info.gpu_available ? " (GPU available)" : " (no CUDA GPU detected)");
+  }
 }
 
 function updateLatencyPill() {
@@ -111,7 +201,10 @@ function setUi(next) {
     txt.textContent = "Loading models…";
   } else if (next === "idle") {
     txt.textContent = "Start listening";
-    $("empty-state")?.classList.remove("hidden");
+    // the hero belongs to an EMPTY transcript only - after a stop the rows
+    // of the session are still on screen and the two must not overlap
+    const hasRows = !!document.querySelector("#transcript .seg.final");
+    $("empty-state")?.classList.toggle("hidden", hasRows);
   } else if (next === "starting") {
     btn.disabled = true;
     btn.classList.add("starting");
@@ -121,11 +214,15 @@ function setUi(next) {
     txt.textContent = "Stop";
     $("empty-state")?.classList.add("hidden");
   }
-  // device selects only editable while idle
+  // device & model selects only editable while idle
   $("mic-device").disabled = next !== "idle" && next !== "loading";
   $("loopback-device").disabled = next !== "idle" && next !== "loading";
   $("src-mic").disabled = next !== "idle" && next !== "loading";
   $("src-loopback").disabled = next !== "idle" && next !== "loading";
+  const modelSel = $("model-select");
+  if (modelSel) modelSel.disabled = !state.modelsReady || next !== "idle";
+  const gpuToggle = $("toggle-gpu");
+  if (gpuToggle) gpuToggle.disabled = state.hwSwitching || !state.modelsReady || next !== "idle";
 }
 
 // capture state per channel: live | error | null (not capturing)
@@ -195,6 +292,40 @@ function renderSpeakers() {
     list.innerHTML = "<em class='muted'>Speakers appear here as they talk</em>";
     return;
   }
+  const mergeable = keys.filter(k => k !== "You");
+  // UNKNOWN / "?" are the unattributed bucket, not a voice: merging INTO
+  // them cannot move a voice profile, so they are sources only
+  const mergeTargets = mergeable.filter(k => k !== "UNKNOWN" && k !== "?");
+  const mergeToggleBtn = $("btn-merge-speakers");
+  const mergeBar = $("speaker-merge-bar");
+  if (mergeToggleBtn) {
+    mergeToggleBtn.classList.toggle("hidden", mergeable.length < 2);
+    if (mergeable.length < 2 && mergeBar) mergeBar.classList.add("hidden");
+  }
+  if (mergeBar && mergeable.length >= 2) {
+    const srcSel = $("merge-source");
+    const tgtSel = $("merge-target");
+    if (srcSel && tgtSel) {
+      srcSel.innerHTML = "";
+      tgtSel.innerHTML = "";
+      for (const k of mergeable) {
+        const o1 = document.createElement("option");
+        o1.value = k;
+        o1.textContent = speakerName(k);
+        srcSel.appendChild(o1);
+      }
+      for (const k of mergeTargets) {
+        const o2 = document.createElement("option");
+        o2.value = k;
+        o2.textContent = speakerName(k);
+        tgtSel.appendChild(o2);
+      }
+      if (mergeable.length >= 2 && mergeTargets.length) {
+        tgtSel.value = mergeTargets[0];
+        srcSel.value = [...mergeable].reverse().find(k => k !== tgtSel.value) || mergeable[0];
+      }
+    }
+  }
   list.innerHTML = "";
   for (const label of keys) {
     const row = document.createElement("div");
@@ -207,15 +338,97 @@ function renderSpeakers() {
     input.placeholder = "rename…";
     input.onchange = async () => {
       const name = input.value.trim() || label;
-      await fetch("/api/rename?label=" + encodeURIComponent(label) +
+      const res = await api("/api/rename?label=" + encodeURIComponent(label) +
                   "&name=" + encodeURIComponent(name), { method: "POST" });
+      if (!res.ok) {
+        // rejected (overlong/invalid): restore the real name - without this
+        // the input kept showing a value Export TXT never used
+        input.value = speakerName(label);
+        toast("Rename rejected by server", "error", 5000);
+        return;
+      }
       state.speakers[label] = name;
       updateSpeakerNames();
       renderSpeakers();
     };
     row.appendChild(chip);
     row.appendChild(input);
+
+    if (label !== "You") {
+      const menuBtn = document.createElement("button");
+      menuBtn.className = "speaker-menu-btn";
+      menuBtn.title = `Actions for ${label}`;
+      menuBtn.textContent = "⋮";
+      menuBtn.onclick = (e) => {
+        e.stopPropagation();
+        const wasOpen = !!row.querySelector(".speaker-menu");
+        document.querySelectorAll(".speaker-menu").forEach(m => m.remove());
+        if (wasOpen) return;
+
+        const menu = document.createElement("div");
+        menu.className = "speaker-menu";
+        const targets = mergeTargets.filter(t => t !== label);
+        if (targets.length) {
+          for (const target of targets) {
+            const item = document.createElement("button");
+            item.className = "speaker-menu-item";
+            item.textContent = `Merge into ${speakerName(target)}`;
+            item.onclick = async () => {
+              menu.remove();
+              const res = await api(
+                "/api/speakers/merge?source=" + encodeURIComponent(label) +
+                "&target=" + encodeURIComponent(target),
+                { method: "POST" }
+              );
+              if (!res.ok) toast("Merge failed: " + await mergeError(res), "error");
+            };
+            menu.appendChild(item);
+          }
+        } else {
+          const none = document.createElement("div");
+          none.className = "speaker-menu-item disabled";
+          none.textContent = "No other speaker to merge into";
+          menu.appendChild(none);
+        }
+        const del = document.createElement("button");
+        del.className = "speaker-menu-item danger";
+        del.textContent = `Delete ${speakerName(label)}`;
+        del.onclick = async () => {
+          menu.remove();
+          const lines = [...document.querySelectorAll(".seg .speaker")]
+            .filter(el => el.dataset.raw === label).length;
+          const msg = lines
+            ? `Delete ${speakerName(label)}? This also removes ${lines} transcript line${lines === 1 ? "" : "s"}. This cannot be undone.`
+            : `Delete ${speakerName(label)}? The voice profile is forgotten; if the person keeps talking they enroll as a new speaker.`;
+          if (!confirm(msg)) return;
+          const res = await api(
+            "/api/speakers/delete?label=" + encodeURIComponent(label),
+            { method: "POST" }
+          );
+          if (!res.ok) toast("Delete failed: " + await mergeError(res), "error");
+          // success feedback arrives via the speaker_deleted broadcast
+        };
+        menu.appendChild(del);
+        row.appendChild(menu);
+        // any click elsewhere closes the menu (deferred so this opening
+        // click does not immediately close it)
+        setTimeout(() => {
+          document.addEventListener("click", () => menu.remove(), { once: true });
+        }, 0);
+      };
+      row.appendChild(menuBtn);
+    }
+
     list.appendChild(row);
+  }
+}
+
+async function mergeError(res) {
+  try {
+    const data = await res.json();
+    return data.error || data.detail || res.status;
+  } catch (_) {
+    return res.status;
   }
 }
 
@@ -229,9 +442,19 @@ function updateSpeakerNames() {
   });
 }
 
+function clearTranscriptRows() {
+  document.querySelectorAll("#transcript .seg").forEach((el) => el.remove());
+  state.activePartials = {};
+  state.segCount = 0;
+  state.wordCount = 0;
+  $("stat-segments").textContent = "0";
+  $("stat-words").textContent = "0";
+  $("empty-state")?.classList.remove("hidden");
+}
+
 function langBadge(lang) {
   if (!lang) return "";
-  return `<span class="lang-badge">${lang}</span>`;
+  return `<span class="lang-badge">${escapeHtml(String(lang))}</span>`;
 }
 
 function addFinal(ev, isReplay) {
@@ -253,14 +476,34 @@ function addFinal(ev, isReplay) {
   // line is dimmed so a possibly-wrong sentence never reads as certain
   if (ev.low_confidence) seg.classList.add("low-conf");
   const time = new Date((ev.wallclock_end || Date.now() / 1000) * 1000);
-  seg.innerHTML = `
-    <div class="meta">
-      <span class="speaker ${speakerClass(label)}" data-raw="${label}">${escapeHtml(speakerName(label))}</span>
-      <span>${time.toLocaleTimeString()}</span>
-      ${langBadge(ev.language)}
-      ${ev.low_confidence ? '<span class="conf-badge" title="low confidence audio">?</span>' : ""}
-    </div>
-    <div class="text">${escapeHtml(ev.text)}</div>`;
+  // built node by node: labels and text come from the server (and from a
+  // restored backup), so none of it may be parsed as markup
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  const spk = document.createElement("span");
+  spk.className = "speaker " + speakerClass(label);
+  spk.dataset.raw = label;
+  spk.textContent = speakerName(label);
+  const when = document.createElement("span");
+  when.textContent = time.toLocaleTimeString();
+  meta.append(spk, when);
+  if (ev.language) {
+    const lang = document.createElement("span");
+    lang.className = "lang-badge";
+    lang.textContent = ev.language;
+    meta.append(lang);
+  }
+  if (ev.low_confidence) {
+    const conf = document.createElement("span");
+    conf.className = "conf-badge";
+    conf.title = "low confidence audio";
+    conf.textContent = "?";
+    meta.append(conf);
+  }
+  const body = document.createElement("div");
+  body.className = "text";
+  body.textContent = ev.text;
+  seg.append(meta, body);
   insertChronological(seg, ev.wallclock_start);
   state.segCount++;
   state.wordCount += ev.text.split(/\s+/).filter(Boolean).length;
@@ -289,7 +532,7 @@ function showListening(ev) {
   const speaker = ev.channel === "mic" ? "You" : "meeting";
   seg.innerHTML = `
     <div class="meta">
-      <span class="speaker ${speakerClass(speaker)}" data-raw="${speaker}">${escapeHtml(speakerName(speaker))}</span>
+      <span class="speaker ${speakerClass(speaker)}" data-raw="${escapeHtml(speaker)}">${escapeHtml(speakerName(speaker))}</span>
     </div>
     <div class="text listening-dots"><span class="stable"></span>listening…</div>`;
   insertChronological(seg, ev.wallclock_start);
@@ -308,7 +551,7 @@ function upsertPartial(ev) {
     const speaker = ev.speaker_hint || (ev.channel === "mic" ? "You" : "meeting");
     seg.innerHTML = `
       <div class="meta">
-        <span class="speaker ${speakerClass(speaker)}" data-raw="${speaker}">${escapeHtml(speakerName(speaker))}</span>
+        <span class="speaker ${speakerClass(speaker)}" data-raw="${escapeHtml(speaker)}">${escapeHtml(speakerName(speaker))}</span>
         ${langBadge(ev.language)}
       </div>
       <div class="text"></div>`;
@@ -341,7 +584,8 @@ function insertChronological(seg, ts) {
 }
 
 function escapeHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 function maybeScroll() {
@@ -352,7 +596,7 @@ function maybeScroll() {
 // ---------------------------------------------------------------- devices
 async function loadDevices() {
   try {
-    const res = await fetch("/api/devices");
+    const res = await api("/api/devices");
     const data = await res.json();
     if (!data.devices) return;
     // mic indices are sounddevice's, loopback indices PyAudioWPatch's -
@@ -378,24 +622,343 @@ function fillDeviceSelect(id, devices) {
 }
 
 // ---------------------------------------------------------------- actions
-async function startCapture() {
-  const kinds = [];
-  if ($("src-mic").checked) kinds.push("mic");
-  if ($("src-loopback").checked) kinds.push("loopback");
-  if (!kinds.length) { toast("Select at least one audio source", "error"); return; }
+const TARGET_SAMPLE_RATE = 16000;
+const BLOCK_SAMPLES = 1600; // 100 ms at 16 kHz
 
-  setUi("starting");
-  const params = new URLSearchParams({ kinds: kinds.join(",") });
-  if ($("mic-device").value) params.set("mic_device", $("mic-device").value);
-  if ($("loopback-device").value) params.set("loopback_device", $("loopback-device").value);
+function setLoopbackModeLabel(mode, detail) {
+  const el = $("loopback-mode-label");
+  if (!el) return;
+  if (mode === "app" && detail) {
+    el.textContent = "— " + detail;
+    return;
+  }
+  const labels = { system: "— system", tab: "— browser tab", app: "— app" };
+  el.textContent = labels[mode] || "— system";
+}
+
+async function loadAudioSessions() {
+  const sel = $("app-session-select");
+  const card = $("picker-card-app");
+  const badge = $("app-support-badge");
+  const desc = $("app-picker-desc");
+  const row = $("picker-app-row");
+  if (!sel || !card) return false;
 
   try {
-    const res = await fetch("/api/start?" + params, { method: "POST" });
+    const res = await api("/api/audio-sessions");
+    const data = await res.json();
+    if (!data.supported) {
+      card.classList.add("disabled");
+      card.dataset.unsupported = "true";
+      badge.textContent = "Needs Win 10 20348+";
+      badge.classList.add("warn");
+      desc.textContent = "Not supported on this Windows build — Entire System audio will be used instead.";
+      row.classList.add("hidden");
+      return false;
+    }
+
+    card.classList.remove("disabled");
+    delete card.dataset.unsupported;
+    badge.textContent = "Per-App";
+    badge.classList.remove("warn");
+    desc.textContent = "Capture audio from a single desktop app (Zoom, Discord, Teams, etc.) without virtual cables";
+    row.classList.remove("hidden");
+
+    const prev = sel.value;
+    sel.innerHTML = "";
+    const sessions = data.sessions || [];
+    if (!sessions.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No active audio apps found (play audio first)";
+      sel.appendChild(opt);
+      return true;
+    }
+    for (const s of sessions) {
+      const opt = document.createElement("option");
+      opt.value = String(s.pid);
+      opt.dataset.name = s.name;
+      const dot = s.active ? "● " : "";
+      const title = s.title ? ` — ${s.title.slice(0, 28)}` : "";
+      opt.textContent = `${dot}${s.name}${title}`;
+      sel.appendChild(opt);
+    }
+    if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function openAudioPicker() {
+  return new Promise((resolve) => {
+    const modal = $("audio-picker-modal");
+    const cards = Array.from(modal.querySelectorAll(".picker-card"));
+    const radios = Array.from(modal.querySelectorAll('input[name="audio-source-mode"]'));
+    const appSelect = $("app-session-select");
+    const refreshBtn = $("btn-refresh-apps");
+
+    const syncSelection = (mode) => {
+      for (const c of cards) c.classList.toggle("selected", c.dataset.mode === mode);
+      for (const r of radios) r.checked = (r.value === mode);
+    };
+    syncSelection(state.loopbackMode || "system");
+
+    loadAudioSessions().then((supported) => {
+      if (!supported && state.loopbackMode === "app") {
+        syncSelection("system");
+      }
+    });
+
+    const cleanup = (result) => {
+      modal.classList.add("hidden");
+      modal.removeEventListener("click", onBackdrop);
+      document.removeEventListener("keydown", onKey);
+      $("picker-cancel").onclick = null;
+      $("picker-close").onclick = null;
+      $("picker-confirm").onclick = null;
+      if (refreshBtn) refreshBtn.onclick = null;
+      for (const c of cards) c.onclick = null;
+      resolve(result);
+    };
+
+    const onBackdrop = (e) => { if (e.target === modal) cleanup(null); };
+    const onKey = (e) => { if (e.key === "Escape") cleanup(null); };
+
+    for (const c of cards) {
+      c.onclick = (e) => {
+        if (c.dataset.unsupported === "true") {
+          toast("Per-app capture requires Windows 10 20348+ / Windows 11; using Entire System", "info");
+          syncSelection("system");
+          return;
+        }
+        syncSelection(c.dataset.mode);
+      };
+    }
+    if (appSelect) {
+      appSelect.onclick = (e) => { e.stopPropagation(); syncSelection("app"); };
+      appSelect.onchange = () => syncSelection("app");
+    }
+    if (refreshBtn) {
+      refreshBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        loadAudioSessions();
+      };
+    }
+
+    $("picker-cancel").onclick = () => cleanup(null);
+    $("picker-close").onclick = () => cleanup(null);
+    $("picker-confirm").onclick = () => {
+      const checked = radios.find(r => r.checked);
+      const mode = checked ? checked.value : "system";
+      if (mode === "app") {
+        const card = $("picker-card-app");
+        if (card?.dataset.unsupported === "true") {
+          cleanup({ mode: "system" });
+          return;
+        }
+        const pid = appSelect?.value ? parseInt(appSelect.value, 10) : null;
+        if (!pid) {
+          toast("Select an app playing audio (or click ↻ to refresh)", "error");
+          return;
+        }
+        const procName = appSelect.selectedOptions[0]?.dataset.name || "App";
+        cleanup({ mode: "app", pid, procName });
+        return;
+      }
+      cleanup({ mode });
+    };
+
+    modal.addEventListener("click", onBackdrop);
+    document.addEventListener("keydown", onKey);
+    modal.classList.remove("hidden");
+  });
+}
+
+function downsampleLinear(input, inRate, outRate) {
+  if (inRate === outRate) return input;
+  const ratio = inRate / outRate;
+  const outLen = Math.floor(input.length / ratio);
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const a = input[idx] || 0;
+    const b = input[Math.min(idx + 1, input.length - 1)] || 0;
+    out[i] = a + (b - a) * frac;
+  }
+  return out;
+}
+
+function stopBrowserAudio() {
+  const ba = state.browserAudio;
+  if (!ba) return;
+  state.browserAudio = null;
+  try { ba.proc?.disconnect(); } catch (_) {}
+  try { ba.source?.disconnect(); } catch (_) {}
+  try { ba.ctx?.close(); } catch (_) {}
+  try { ba.stream?.getTracks().forEach(t => t.stop()); } catch (_) {}
+  try { ba.ws?.close(); } catch (_) {}
+}
+
+async function startBrowserAudio(mode) {
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    throw new Error("Browser tab/window audio capture is not supported here");
+  }
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: { displaySurface: mode === "tab" ? "browser" : "window" },
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    },
+    preferCurrentTab: false,
+  });
+
+  // Audio-only: immediately stop video tracks so no screen video is captured.
+  for (const vt of stream.getVideoTracks()) {
+    vt.stop();
+    stream.removeTrack(vt);
+  }
+
+  const audioTracks = stream.getAudioTracks();
+  if (!audioTracks.length) {
+    stream.getTracks().forEach(t => t.stop());
+    throw new Error("No audio track shared — check 'Share audio' or use Entire System");
+  }
+
+  const surface = audioTracks[0].getSettings?.().displaySurface;
+  if (surface === "monitor") {
+    toast("Sharing Entire Screen audio (includes all open tabs/apps; use Browser Tab to isolate one tab)", "info", 6500);
+  }
+
+  audioTracks[0].onended = () => {
+    // the user ended the share from the browser's own UI: only the shared
+    // channel is gone - the microphone must keep capturing. The server
+    // removes the external channel when the socket closes and idles the
+    // pipeline itself if nothing else is feeding it.
+    if (!state.browserAudio) return;
+    stopBrowserAudio();
+    setSourceState("loopback", "off");
+    waveIdle("loopback", true);
+    if (state.ui === "listening") {
+      toast(state.liveChannels?.has("mic")
+        ? "Shared audio stopped — microphone still listening"
+        : "Shared audio stopped", "info");
+    }
+  };
+
+  state.browserAudio = { stream };
+}
+
+// second half of browser capture: the server only accepts audio on a channel
+// the current /api/start registered, from a socket carrying that session's
+// token - so the socket opens after start, not before
+async function connectBrowserAudio(token) {
+  const ba = state.browserAudio;
+  if (!ba?.stream) throw new Error("No shared audio stream");
+  if (!token) throw new Error("Server did not authorize browser audio");
+  const stream = ba.stream;
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(
+    `${proto}://${location.host}/ws/audio/loopback?token=${encodeURIComponent(token)}`);
+  ws.binaryType = "arraybuffer";
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = () => reject(new Error("Audio WebSocket connection failed"));
+  });
+
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state === "suspended") await ctx.resume();
+  const source = ctx.createMediaStreamSource(stream);
+  const proc = ctx.createScriptProcessor(4096, 1, 1);
+
+  let pending = new Float32Array(0);
+  proc.onaudioprocess = (ev) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const mono = ev.inputBuffer.getChannelData(0);
+    const resampled = downsampleLinear(mono, ctx.sampleRate, TARGET_SAMPLE_RATE);
+    const merged = new Float32Array(pending.length + resampled.length);
+    merged.set(pending, 0);
+    merged.set(resampled, pending.length);
+    let offset = 0;
+    while (offset + BLOCK_SAMPLES <= merged.length) {
+      const chunk = merged.slice(offset, offset + BLOCK_SAMPLES);
+      ws.send(chunk.buffer);
+      offset += BLOCK_SAMPLES;
+    }
+    pending = merged.slice(offset);
+  };
+
+  source.connect(proc);
+  proc.connect(ctx.destination);
+
+  state.browserAudio = { stream, ctx, source, proc, ws };
+}
+
+async function startCapture() {
+  const micOn = $("src-mic").checked;
+  const loopbackOn = $("src-loopback").checked;
+  if (!micOn && !loopbackOn) { toast("Select at least one audio source", "error"); return; }
+
+  let pick = { mode: "system" };
+  if (loopbackOn) {
+    pick = await openAudioPicker();
+    if (!pick) return; // user cancelled
+    state.loopbackMode = pick.mode;
+    setLoopbackModeLabel(pick.mode, pick.procName);
+  }
+
+  setUi("starting");
+
+  const hwKinds = [];
+  const extKinds = [];
+  if (micOn) hwKinds.push("mic");
+  if (loopbackOn) {
+    if (pick.mode === "system" || pick.mode === "app") {
+      hwKinds.push("loopback");
+    } else {
+      try {
+        await startBrowserAudio(pick.mode);
+        extKinds.push("loopback");
+      } catch (e) {
+        stopBrowserAudio();
+        setUi("idle");
+        if (e.name !== "NotAllowedError") {
+          toast(e.message || "Audio capture cancelled", "error", 6000);
+        } else {
+          toast("Audio share cancelled", "info");
+        }
+        return;
+      }
+    }
+  }
+
+  const params = new URLSearchParams({ kinds: hwKinds.join(",") });
+  if (extKinds.length) params.set("external_channels", extKinds.join(","));
+  if ($("mic-device").value) params.set("mic_device", $("mic-device").value);
+  if (pick.mode === "system" && $("loopback-device").value) {
+    params.set("loopback_device", $("loopback-device").value);
+  }
+  if (pick.mode === "app" && pick.pid) {
+    params.set("loopback_pid", String(pick.pid));
+    if (pick.procName) params.set("loopback_proc_name", pick.procName);
+  }
+
+  try {
+    const res = await api("/api/start?" + params, { method: "POST" });
     const data = await res.json();
     if (!res.ok || data.error) {
+      stopBrowserAudio();
       setUi("idle");
       toast("Start failed: " + (data.detail || data.error || res.status), "error", 7000);
       return;
+    }
+    if (data.fallback) {
+      toast(data.fallback, "info", 7000);
+      setLoopbackModeLabel("system");
     }
     // errors per channel are reported even when overall start succeeds
     for (const [kind, err] of Object.entries(data.errors || {})) {
@@ -403,25 +966,41 @@ async function startCapture() {
       setSourceState(kind, "error");
     }
     if (!data.started?.length && !data.already) {
+      stopBrowserAudio();
       setUi("idle");
       toast("No audio source could be started — see errors above", "error", 7000);
       return;
     }
+    if (extKinds.length) {
+      try {
+        await connectBrowserAudio(data.audio_token);
+      } catch (e) {
+        await stopCapture();
+        toast("Start failed: " + (e.message || "browser audio"), "error", 7000);
+        return;
+      }
+    }
+    state.liveChannels = new Set(data.started || []);
     for (const kind of data.started || []) {
       setSourceState(kind, "live");
       waveIdle(kind, false);
     }
     setUi("listening");
+    state.latencySamples = [];
+    $("pill-latency")?.classList.add("hidden");
     startDurationTimer();
     toast("Listening — speak or play meeting audio", "success");
   } catch (e) {
+    stopBrowserAudio();
     setUi("idle");
     toast("Start failed: " + e.message, "error", 7000);
   }
 }
 
 async function stopCapture() {
-  await fetch("/api/stop", { method: "POST" });
+  stopBrowserAudio();
+  await api("/api/stop", { method: "POST" });
+  state.liveChannels = new Set();
   setUi("idle");
   stopDurationTimer();
   for (const ch of ["mic", "loopback"]) { waveIdle(ch, true); setSourceState(ch, "off"); }
@@ -440,19 +1019,25 @@ function connectWs() {
   ws.onopen = () => {
     setConn(true);
     // sync current server state
-    fetch("/api/status").then(r => r.json()).then(st => {
+    api("/api/status").then(r => r.json()).then(st => {
       state.modelsReady = st.models_ready;
       if (st.running) {
         setUi("listening");
         startDurationTimer();
         // /api/status exposes capture as {kind: {alive, ...}}, not a list
         for (const [kind, info] of Object.entries(st.capture || {})) {
-          if (info && info.alive) { setSourceState(kind, "live"); waveIdle(kind, false); }
+          if (info && info.alive) {
+            state.liveChannels.add(kind);
+            setSourceState(kind, "live");
+            waveIdle(kind, false);
+          }
         }
       } else {
         setUi(st.models_ready ? "idle" : "loading");
       }
-      if (st.models_ready) setModelStatus((st.config && st.config.model_size) || "ready", true);
+      if (st.config) syncModelSelect(st.config.model_size, st.config.compute_type);
+      if (st.hardware) updateHardwareUi(st.hardware, false);
+      if (st.models_ready) setModelStatus("ready", true);
     });
   };
 
@@ -476,6 +1061,10 @@ function handleEvent(ev) {
       // (or joining mid-meeting) wiped the visible transcript even though
       // the server carefully kept it. Replay history, then live events
       // continue on top.
+      // rows already on the page are dropped first: after a backend restart
+      // (or a reconnect) the snapshot is the truth, and replaying it on top
+      // of old rows showed lines Export TXT no longer contained
+      clearTranscriptRows();
       state.speakers = {};
       state.speakerOrder = [];
       for (const [label, name] of Object.entries(ev.speaker_names || {})) {
@@ -485,9 +1074,25 @@ function handleEvent(ev) {
       for (const seg of ev.segments || []) {
         addFinal({ ...seg, type: "final" }, true);
       }
+      if (ev.hardware) updateHardwareUi(ev.hardware, false);
       renderSpeakers();
       break;
     }
+
+    case "hardware_status":
+      updateHardwareUi(ev.hardware, Boolean(ev.switching));
+      if (!ev.switching && ev.error) {
+        toast("Hardware switch failed: " + ev.error, "error", 7000);
+      } else if (!ev.switching && ev.hardware) {
+        if (ev.hardware.fallback) {
+          toast(ev.hardware.fallback_reason || "No compatible GPU detected — fell back to CPU", "error", 7000);
+        } else if (ev.hardware.provider === "cuda") {
+          toast(`GPU acceleration enabled (${ev.hardware.gpu_name || "CUDA"})`, "success");
+        } else {
+          toast("Switched to CPU mode (int8)", "info");
+        }
+      }
+      break;
 
     case "level":
       pushLevel(ev.channel, ev.rms);
@@ -507,14 +1112,24 @@ function handleEvent(ev) {
       break;
 
     case "model_status":
+      if (ev.model_size) syncModelSelect(ev.model_size, ev.compute_type);
+      if (ev.hardware) updateHardwareUi(ev.hardware, false);
       if (ev.ready) {
+        // also the outcome of a failed switch the server rolled back: the
+        // previous model is serving again, so controls come back and the
+        // selector (synced above) shows what is actually loaded
         state.modelsReady = true;
         setModelStatus("ready", true);
         if (state.ui === "loading") setUi("idle");
+        if (ev.error) {
+          toast(`Model switch failed — still on ${ev.model_size || "previous model"}: ${ev.message}`, "error", 8000);
+        }
       } else if (ev.error) {
+        state.modelsReady = false;
         setModelStatus("load failed", false);
         toast("Model load failed: " + ev.message, "error", 8000);
       } else {
+        state.modelsReady = false;
         setModelStatus(ev.message, false);
       }
       break;
@@ -547,14 +1162,43 @@ function handleEvent(ev) {
       break;
 
     case "speakers_reset":
-      // server forgot all voice centroids, but label numbering continues -
-      // so old labels never get reused and the user's manual renames stay
-      // valid for the history they describe. Only the legend ordering
-      // restarts; wiping names would destroy rename work the user did
-      // mid-meeting (and the server keeps them too - export stays consistent)
-      updateSpeakerNames();
+      // server forgot all voice centroids; clear sidebar speaker list so new
+      // voices enroll fresh, while leaving already-rendered transcript text intact
+      state.speakers = state.speakers.You !== undefined ? { You: state.speakers.You } : {};
+      state.speakerOrder = [];
       renderSpeakers();
       toast("Speakers cleared - new voices enroll fresh", "success");
+      break;
+
+    case "speakers_merged":
+      document.querySelectorAll(".seg .speaker").forEach((el) => {
+        if (el.dataset.raw === ev.source) {
+          el.dataset.raw = ev.target;
+          el.textContent = speakerName(ev.target);
+          el.className = "speaker " + speakerClass(ev.target);
+        }
+      });
+      delete state.speakers[ev.source];
+      state.speakerOrder = state.speakerOrder.filter(s => s !== ev.source);
+      renderSpeakers();
+      toast(ev.merged_centroid === false
+        ? `Merged ${ev.source} → ${speakerName(ev.target)} (history only — ${ev.source} had no voice profile)`
+        : `Merged ${ev.source} → ${speakerName(ev.target)}`, "success");
+      break;
+
+    case "speaker_deleted":
+      document.querySelectorAll(".seg .speaker").forEach((el) => {
+        if (el.dataset.raw === ev.label) {
+          const row = el.closest(".seg");
+          if (row) row.remove();
+        }
+      });
+      delete state.speakers[ev.label];
+      state.speakerOrder = state.speakerOrder.filter(s => s !== ev.label);
+      renderSpeakers();
+      toast(ev.removed
+        ? `Deleted ${ev.label} and ${ev.removed} transcript line${ev.removed === 1 ? "" : "s"}`
+        : `Deleted ${ev.label}`, "success");
       break;
 
 
@@ -576,9 +1220,105 @@ window.addEventListener("DOMContentLoaded", () => {
   updateSourceVisuals();
 
   $("btn-reset-speakers").onclick = async () => {
-    const res = await fetch("/api/speakers/reset", { method: "POST" });
+    const res = await api("/api/speakers/reset", { method: "POST" });
     if (!res.ok) toast("Reset failed", "error");
     // success feedback arrives via the speakers_reset broadcast
+  };
+
+  $("toggle-gpu").onchange = async (e) => {
+    const wantGpu = e.target.checked;
+    if (wantGpu && state.hardware && !state.hardware.gpu_available) {
+      toast("No compatible CUDA GPU detected — staying on CPU Fallback", "error", 6500);
+      e.target.checked = false;
+      updateHardwareUi({ ...state.hardware, fallback: true, fallback_reason: "No compatible CUDA GPU detected — running on CPU (int8)" }, false);
+      return;
+    }
+    state.modelsReady = false;
+    setUi("loading");
+    updateHardwareUi(state.hardware, true);
+    setModelStatus(wantGpu ? "switching to GPU…" : "switching to CPU…", false);
+    try {
+      const res = await api("/api/hardware", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ use_gpu: wantGpu }),
+      });
+      if (!res.ok) {
+        toast("Hardware switch failed", "error");
+        updateHardwareUi(state.hardware, false);
+      }
+    } catch (err) {
+      toast("Hardware switch failed: " + err.message, "error");
+      updateHardwareUi(state.hardware, false);
+    }
+  };
+
+  $("model-select").onchange = async (e) => {
+    const [modelSize, computeType] = e.target.value.split("|");
+    state.modelsReady = false;
+    setUi("loading");
+    setModelStatus(`loading ${modelSize}…`, false);
+    try {
+      const res = await api(
+        "/api/model?model_size=" + encodeURIComponent(modelSize) +
+        "&compute_type=" + encodeURIComponent(computeType),
+        { method: "POST" }
+      );
+      if (!res.ok) toast("Model switch failed", "error");
+    } catch (err) {
+      toast("Model switch failed: " + err.message, "error");
+    }
+  };
+
+  $("btn-restart-server").onclick = async () => {
+    const btn = $("btn-restart-server");
+    btn.disabled = true;
+    stopBrowserAudio();
+    stopDurationTimer();
+    for (const ch of ["mic", "loopback"]) { waveIdle(ch, true); setSourceState(ch, "off"); }
+    const prevUi = state.ui;
+    state.modelsReady = false;
+    setUi("loading");
+    setModelStatus("restarting backend…", false);
+    toast("Restarting backend processes…", "info");
+    try {
+      const res = await api("/api/restart", { method: "POST" });
+      if (!res.ok) {
+        // the backend aborts the restart when the transcript backup cannot
+        // be written - nothing was torn down, so restore the UI as it was
+        const data = await res.json().catch(() => ({}));
+        toast("Restart aborted: " + (data.error || res.status), "error", 9000);
+        state.modelsReady = true;
+        setUi(prevUi === "loading" ? "idle" : prevUi);
+        setModelStatus("models ready", true);
+        btn.disabled = false;
+        return;
+      }
+    } catch (_) {
+      // Expected if uvicorn closes the connection during restart; WS auto-reconnects
+    } finally {
+      setTimeout(() => { btn.disabled = false; }, 3000);
+    }
+  };
+
+  $("btn-merge-speakers").onclick = () => {
+    $("speaker-merge-bar")?.classList.toggle("hidden");
+  };
+
+  $("btn-do-merge").onclick = async () => {
+    const source = $("merge-source")?.value;
+    const target = $("merge-target")?.value;
+    if (!source || !target || source === target) {
+      toast("Choose two different speakers to merge", "error");
+      return;
+    }
+    const res = await api(
+      "/api/speakers/merge?source=" + encodeURIComponent(source) +
+      "&target=" + encodeURIComponent(target),
+      { method: "POST" }
+    );
+    if (!res.ok) toast("Merge failed: " + await mergeError(res), "error");
+    else $("speaker-merge-bar")?.classList.add("hidden");
   };
 
   $("btn-clear").onclick = () => {
@@ -590,7 +1330,7 @@ window.addEventListener("DOMContentLoaded", () => {
   };
 
   $("btn-export").onclick = async () => {
-    const res = await fetch("/api/export.txt");
+    const res = await api("/api/export.txt");
     if (!res.ok) { toast("Export failed", "error"); return; }
     const text = await res.text();
     if (!text.trim()) { toast("Nothing to export yet", "error"); return; }

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Meeting Transcription — Real-Time Bilingual ASR</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=7">
 </head>
 <body>
   <header>
@@ -17,8 +17,18 @@
       <div class="pill" id="pill-conn" title="WebSocket connection">
         <span class="dot disconnected" id="conn-dot"></span><span id="conn-text">connecting</span>
       </div>
-      <div class="pill" id="pill-model" title="ASR model status">
-        <span class="pill-icon">⬡</span><span id="model-text">loading models…</span>
+      <div class="pill" id="pill-model" title="Select Whisper ASR model">
+        <span class="pill-icon">⬡</span>
+        <select id="model-select" class="pill-select" disabled>
+          <option value="tiny|int8_float16">tiny (int8)</option>
+          <option value="base|int8_float16">base (int8)</option>
+          <option value="small|int8_float16">small (int8 · fastest)</option>
+          <option value="small|float16">small (fp16)</option>
+          <option value="medium|int8_float16">medium (int8)</option>
+          <option value="large-v3-turbo|int8_float16" selected>large-v3-turbo (int8)</option>
+          <option value="large-v3-turbo|float16">large-v3-turbo (fp16)</option>
+        </select>
+        <span id="model-text">loading models…</span>
       </div>
       <div class="pill hidden" id="pill-latency" title="Mean time from utterance end to final text">
         <span class="pill-icon">⚡</span><span id="latency-text">—</span>
@@ -47,7 +57,7 @@
         <div class="source" id="source-mic">
           <div class="source-head">
             <label class="source-toggle" for="src-mic">
-              <input type="checkbox" id="src-mic" checked>
+              <input type="checkbox" id="src-mic">
               <span class="switch" aria-hidden="true"></span>
               <b>Microphone</b> <span class="muted">— You</span>
             </label>
@@ -62,7 +72,7 @@
             <label class="source-toggle" for="src-loopback">
               <input type="checkbox" id="src-loopback" checked>
               <span class="switch" aria-hidden="true"></span>
-              <b>Meeting audio</b> <span class="muted">— system</span>
+              <b>Meeting audio</b> <span class="muted" id="loopback-mode-label">— system</span>
             </label>
             <span class="source-state" id="loopback-state">off</span>
           </div>
@@ -73,14 +83,41 @@
         <p class="source-hint muted">Bars move = audio is being captured. If flat while speaking, check the selected device.</p>
       </section>
 
+      <!-- hardware acceleration -->
+      <section class="card hw-card">
+        <div class="hw-head">
+          <h2>Hardware</h2>
+          <span class="hw-badge switching" id="hw-status-badge">Checking…</span>
+        </div>
+        <label class="source-toggle hw-toggle" for="toggle-gpu">
+          <input type="checkbox" id="toggle-gpu" checked disabled>
+          <span class="switch" aria-hidden="true"></span>
+          <span><b>Hardware Acceleration</b> <span class="muted">(GPU)</span></span>
+        </label>
+        <p class="hw-detail muted" id="hw-device-detail">Probing CUDA execution provider…</p>
+      </section>
+
       <!-- speakers -->
       <section class="card">
         <div class="speakers-head">
           <h2>Speakers</h2>
-          <button id="btn-reset-speakers" class="btn-ghost btn-small" title="Forget all learned voices - useful when noise created wrong speakers">Reset</button>
+          <div class="speakers-actions">
+            <button id="btn-merge-speakers" class="btn-ghost btn-small hidden" title="Merge two speakers into one">Merge</button>
+            <button id="btn-reset-speakers" class="btn-ghost btn-small" title="Forget all learned voices - useful when noise created wrong speakers">Reset</button>
+          </div>
+        </div>
+        <div id="speaker-merge-bar" class="speaker-merge-bar hidden">
+          <select id="merge-source" class="device-select"></select>
+          <span class="muted">→</span>
+          <select id="merge-target" class="device-select"></select>
+          <button id="btn-do-merge" class="btn-primary btn-small">Merge</button>
         </div>
         <div id="speaker-list"><em class="muted">Speakers appear here as they talk</em></div>
       </section>
+
+      <div class="sidebar-footer">
+        <button id="btn-restart-server" class="btn-ghost btn-restart" title="Restart backend server &amp; models without reloading this page">↻ Restart server</button>
+      </div>
     </aside>
 
     <main>
@@ -103,8 +140,60 @@
     </main>
   </div>
 
+  <div id="audio-picker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="picker-title">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h3 id="picker-title">Choose Meeting Audio Source</h3>
+          <p class="muted modal-sub">Audio only — no screen video is recorded or sent</p>
+        </div>
+        <button id="picker-close" class="btn-icon-close" aria-label="Close">✕</button>
+      </div>
+
+      <div class="picker-options">
+        <label class="picker-card selected" data-mode="system">
+          <input type="radio" name="audio-source-mode" value="system" checked>
+          <div class="picker-icon">🖥</div>
+          <div class="picker-body">
+            <div class="picker-title">Entire System <span class="picker-badge">Default</span></div>
+            <div class="picker-desc">Captures all system audio directly via WASAPI loopback (Zoom, Meet, Discord, etc.)</div>
+          </div>
+        </label>
+
+        <label class="picker-card" data-mode="tab">
+          <input type="radio" name="audio-source-mode" value="tab">
+          <div class="picker-icon">🌐</div>
+          <div class="picker-body">
+            <div class="picker-title">Browser Tab</div>
+            <div class="picker-desc">Pick a specific browser tab (e.g. Google Meet / YouTube) and capture its audio only</div>
+          </div>
+        </label>
+
+        <label class="picker-card" data-mode="app" id="picker-card-app">
+          <input type="radio" name="audio-source-mode" value="app">
+          <div class="picker-icon">🪟</div>
+          <div class="picker-body">
+            <div class="picker-title">Application (Windows) <span class="picker-badge" id="app-support-badge">Per-App</span></div>
+            <div class="picker-desc" id="app-picker-desc">Capture audio from a single desktop app (Zoom, Discord, Teams, etc.) without virtual cables</div>
+            <div class="picker-app-row" id="picker-app-row">
+              <select class="device-select" id="app-session-select">
+                <option value="">Loading apps…</option>
+              </select>
+              <button type="button" class="btn-ghost btn-small" id="btn-refresh-apps" title="Refresh active audio apps">↻</button>
+            </div>
+          </div>
+        </label>
+      </div>
+
+      <div class="modal-actions">
+        <button id="picker-cancel" class="btn-ghost">Cancel</button>
+        <button id="picker-confirm" class="btn-primary">Start Listening</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-wrap"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

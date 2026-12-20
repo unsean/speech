@@ -11,11 +11,12 @@ Threading model:
 
 from __future__ import annotations
 
+import secrets
 import time
 
-from .asr_engine import ASREngine
+from .asr_engine import ASREngine, detect_hardware, resolve_device_and_compute
 from .audio_capture import CaptureManager
-from .config import Config
+from .config import Config, save_user_prefs
 from .diarization import OnlineSpeakerClusterer, SpeakerEmbedder
 from .inference_worker import InferenceWorker
 from .session import Session
@@ -31,6 +32,10 @@ class Pipeline:
 
         self.asr: ASREngine | None = None
         self.embedder: SpeakerEmbedder | None = None
+        self._hw_info: dict = detect_hardware()
+        self._requested_gpu: bool = (cfg.asr.device == "cuda")
+        self._hw_fallback: bool = False
+        self._hw_fallback_reason: str | None = None
         self.clusterer = OnlineSpeakerClusterer(
             similarity_threshold=cfg.diarization.similarity_threshold,
             centroid_momentum=cfg.diarization.centroid_momentum,
@@ -48,7 +53,13 @@ class Pipeline:
         self.worker: InferenceWorker | None = None
         self.capture = CaptureManager()
 
-        # per-channel processing state, created in start()
+        # per-channel processing state, created in start(). The lock
+        # serializes map mutation against iteration: a browser socket
+        # disconnecting (remove_external) while /api/stop iterates the map
+        # used to raise "dictionary changed size during iteration" and kill
+        # the stop halfway
+        import threading
+        self._ch_lock = threading.Lock()
         self.channels: dict[str, dict] = {}
         self.running = False
         # session generation: incremented on every start(). Jobs still in
@@ -60,12 +71,35 @@ class Pipeline:
         # suppression: stationary noise makes Whisper emit the identical
         # short artifact phrase over and over; people do not
         self._last_short_final: dict[str, tuple[float, str]] = {}
+        self.external_channels: set[str] = set()
+        self.audio_token: str | None = None
 
     # ------------------------------------------------------------ lifecycle
 
+    def hardware_status(self) -> dict:
+        """Current hardware acceleration status for UI/API."""
+        hw = self._hw_info
+        active_device = self.asr.device if self.asr is not None else self.cfg.asr.device
+        active_compute = self.asr.compute_type if self.asr is not None else self.cfg.asr.compute_type
+        return {
+            "gpu_available": hw.get("gpu_available", False),
+            "gpu_name": hw.get("gpu_name"),
+            "vram_mb": hw.get("vram_mb"),
+            "cpu_threads": hw.get("cpu_threads", 4),
+            "provider": active_device,          # "cuda" | "cpu"
+            "use_gpu": active_device == "cuda",
+            "requested_gpu": self._requested_gpu,
+            "compute_type": active_compute,
+            "model_size": self.cfg.asr.model_size,
+            "fallback": self._hw_fallback,
+            "fallback_reason": self._hw_fallback_reason,
+        }
+
     def load_models(self, progress=None) -> None:
         progress = progress or (lambda msg: None)
+        self._hw_info = detect_hardware()
         if self.asr is None:
+            self._requested_gpu = (self.cfg.asr.device == "cuda")
             progress(f"loading Whisper {self.cfg.asr.model_size} "
                      f"({self.cfg.asr.device}/{self.cfg.asr.compute_type})...")
             self.asr = ASREngine(
@@ -74,26 +108,262 @@ class Pipeline:
                 compute_type=self.cfg.asr.compute_type,
                 beam_size=self.cfg.asr.beam_size,
             )
-            progress(f"whisper ready in {self.asr.load_seconds:.1f}s")
+            self.cfg.asr.device = self.asr.device
+            self.cfg.asr.compute_type = self.asr.compute_type
+            self._hw_fallback = self.asr.fallback
+            self._hw_fallback_reason = self.asr.fallback_reason
+            progress(f"whisper ready on {self.asr.device}/{self.asr.compute_type} in {self.asr.load_seconds:.1f}s")
         if self.cfg.diarization.enabled and self.embedder is None:
-            progress("loading ECAPA-TDNN speaker embedder...")
-            self.embedder = SpeakerEmbedder(device=self.cfg.asr.device)
+            progress(f"loading ECAPA-TDNN speaker embedder ({self.asr.device})...")
+            self.embedder = SpeakerEmbedder(device=self.asr.device)
             progress("embedder ready")
         if self.worker is None:
-            self.worker = InferenceWorker(
-                self.asr, self.embedder, self._on_worker_result,
-                language=self.cfg.asr.language,
+            self._start_worker()
+
+    def _start_worker(self) -> None:
+        self.worker = InferenceWorker(
+            self.asr, self.embedder, self._on_worker_result,
+            language=self.cfg.asr.language,
+            diarization_cfg=self.cfg.diarization,
+            max_queue_lag_seconds=self.cfg.asr.max_queue_lag_seconds,
+        )
+        self.worker.start()
+
+    def _stop_worker(self) -> None:
+        """Finish speech that is already queued, then stop the worker.
+        Finals are transcribed (drafts discarded) so a model/hardware switch
+        or restart never eats the last thing somebody said."""
+        if self.worker is None:
+            return
+        if not self.worker.drain(self.cfg.asr.switch_drain_timeout_seconds):
+            print("[pipeline] worker drain timed out - queued speech dropped",
+                  flush=True)
+        self.worker.stop()
+        self.worker.join(timeout=3.0)
+        self.worker = None
+
+    def _engine_state(self) -> dict | None:
+        """What is needed to rebuild the current engine after a failed swap."""
+        if self.asr is None:
+            return None
+        return {
+            "model_size": self.cfg.asr.model_size,
+            "device": self.asr.device,
+            "compute_type": self.asr.compute_type,
+            "requested_gpu": self._requested_gpu,
+            "fallback": self._hw_fallback,
+            "fallback_reason": self._hw_fallback_reason,
+        }
+
+    def _restore_engine(self, old: dict | None, progress) -> None:
+        """Roll back to the engine that was serving before a failed swap, so
+        the failure costs the user the switch but not transcription itself."""
+        import gc
+        import torch
+
+        if old is None:
+            return
+        self.asr = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        progress(f"restoring {old['model_size']} ({old['device']}/{old['compute_type']})…")
+        self.asr = ASREngine(
+            model_size=old["model_size"],
+            device=old["device"],
+            compute_type=old["compute_type"],
+            beam_size=self.cfg.asr.beam_size,
+        )
+        self.cfg.asr.model_size = old["model_size"]
+        self.cfg.asr.device = self.asr.device
+        self.cfg.asr.compute_type = self.asr.compute_type
+        self._requested_gpu = old["requested_gpu"]
+        self._hw_fallback = old["fallback"] or self.asr.fallback
+        self._hw_fallback_reason = self.asr.fallback_reason or old["fallback_reason"]
+        if self.cfg.diarization.enabled and self.embedder is None:
+            self.embedder = SpeakerEmbedder(device=self.asr.device)
+        self._start_worker()
+
+    def reload_asr(self, model_size: str, compute_type: str = "int8_float16", progress=None) -> None:
+        """Swap the Whisper model in-place without reloading the speaker embedder.
+
+        The old engine is released before the new one loads (both do not fit
+        a 4 GB card together), so config, prefs and worker only change once
+        the new engine exists; on failure the old engine is rebuilt and the
+        error re-raised."""
+        import gc
+        import torch
+
+        progress = progress or (lambda msg: None)
+        if self.running:
+            self.stop()
+        old = self._engine_state()
+        self._stop_worker()
+
+        self.asr = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        try:
+            resolved_dev, resolved_ct, fb, fb_reason = resolve_device_and_compute(
+                self.cfg.asr.device, compute_type
             )
-            self.worker.start()
+            progress(f"loading {model_size} ({resolved_dev}/{resolved_ct})…")
+            asr = ASREngine(
+                model_size=model_size,
+                device=resolved_dev,
+                compute_type=resolved_ct,
+                beam_size=self.cfg.asr.beam_size,
+            )
+        except Exception:
+            self._restore_engine(old, progress)
+            raise
+        self.asr = asr
+        self.cfg.asr.model_size = model_size
+        self.cfg.asr.device = self.asr.device
+        self.cfg.asr.compute_type = self.asr.compute_type
+        self._hw_fallback = fb or self.asr.fallback
+        self._hw_fallback_reason = self.asr.fallback_reason or fb_reason
+        # the engine may have silently fallen back to CPU inside its
+        # constructor (CUDA init failure): the speaker embedder must follow,
+        # because leaving it on the broken device makes every embedding
+        # extraction fail inside the worker thread
+        if (self.embedder is not None
+                and getattr(self.embedder, "device", None) != self.asr.device):
+            try:
+                progress(f"moving speaker embedder to {self.asr.device}…")
+                self.embedder = None
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                self.embedder = SpeakerEmbedder(device=self.asr.device)
+            except Exception as exc:
+                print(f"[pipeline] embedder device follow failed: {exc}", flush=True)
+                self.embedder = None
+        save_user_prefs({
+            "model_size": self.cfg.asr.model_size,
+            "compute_type": self.cfg.asr.compute_type,
+            "use_gpu": self.cfg.asr.device == "cuda",
+        })
+        self._start_worker()
+        progress(f"{model_size} ready on {self.asr.device}/{self.asr.compute_type} in {self.asr.load_seconds:.1f}s")
+
+    def switch_hardware(self, use_gpu: bool, progress=None) -> dict:
+        """Live-switch STT + speaker embedder between CUDA GPU and CPU.
+        Rolls back to the previous engine and embedder if loading fails."""
+        import gc
+        import torch
+
+        progress = progress or (lambda msg: None)
+        self._hw_info = detect_hardware()
+        old = self._engine_state()
+        self._requested_gpu = bool(use_gpu)
+
+        requested_device = "cuda" if use_gpu else "cpu"
+        # Pick optimal quantization for the target execution provider
+        if use_gpu:
+            requested_compute = (
+                self.cfg.asr.compute_type
+                if self.cfg.asr.compute_type in ("int8_float16", "float16", "int8")
+                else "int8_float16"
+            )
+            if requested_compute == "int8":
+                requested_compute = "int8_float16"
+        else:
+            requested_compute = "int8"
+
+        resolved_dev, resolved_ct, fb, fb_reason = resolve_device_and_compute(
+            requested_device, requested_compute
+        )
+
+        # If GPU was requested but unavailable and we're already on CPU, don't waste reload time
+        if fb and self.asr is not None and self.asr.device == "cpu":
+            self._hw_fallback = True
+            self._hw_fallback_reason = fb_reason
+            save_user_prefs({"use_gpu": False, "compute_type": self.asr.compute_type})
+            return self.hardware_status()
+
+        if self.running:
+            self.stop()
+        self._stop_worker()
+
+        self.asr = None
+        self.embedder = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        try:
+            progress(f"switching to {resolved_dev.upper()} ({resolved_ct})…")
+            asr = ASREngine(
+                model_size=self.cfg.asr.model_size,
+                device=resolved_dev,
+                compute_type=resolved_ct,
+                beam_size=self.cfg.asr.beam_size,
+            )
+            embedder = None
+            if self.cfg.diarization.enabled:
+                progress(f"loading speaker embedder ({asr.device})…")
+                embedder = SpeakerEmbedder(device=asr.device)
+        except Exception:
+            asr = None
+            self._restore_engine(old, progress)
+            raise
+        self.asr = asr
+        self.embedder = embedder
+        self.cfg.asr.device = self.asr.device
+        self.cfg.asr.compute_type = self.asr.compute_type
+        self._hw_fallback = fb or self.asr.fallback
+        self._hw_fallback_reason = self.asr.fallback_reason or fb_reason
+        self._start_worker()
+
+        save_user_prefs({
+            "use_gpu": self.cfg.asr.device == "cuda",
+            "model_size": self.cfg.asr.model_size,
+            "compute_type": self.cfg.asr.compute_type,
+        })
+        progress(f"ready on {self.asr.device.upper()} ({self.asr.compute_type})")
+        return self.hardware_status()
 
     def reset_speakers(self) -> int:
         """Mid-session speaker reset: forget all voice centroids so noise-
         polluted clustering starts over. Transcript history is untouched."""
         n = self.clusterer.reset_mid_session()
+        self.session.clear_last_speakers()
         self._broadcast({"type": "speakers_reset", "next": n})
         return n
 
-    def start(self, kinds: list[str], device_overrides: dict | None = None) -> dict:
+    def merge_speakers(self, source_label: str, target_label: str) -> dict:
+        """Merge source_label into target_label across centroids and history."""
+        merged_centroid = self.clusterer.merge(source_label, target_label)
+        target_display = self.session.merge_speakers(source_label, target_label)
+        self._broadcast({
+            "type": "speakers_merged",
+            "source": source_label,
+            "target": target_label,
+            "target_display": target_display,
+            "merged_centroid": merged_centroid,
+        })
+        return {
+            "source": source_label,
+            "target": target_label,
+            "target_display": target_display,
+            "merged_centroid": merged_centroid,
+        }
+
+    def delete_speaker(self, label: str) -> dict:
+        """Erase one speaker: forget its voice profile and strip its rows
+        from the transcript. Finals of that voice still in flight are
+        dropped by the session when they land."""
+        had_cluster = self.clusterer.delete(label)
+        removed = self.session.delete_speaker(label)
+        self._broadcast({"type": "speaker_deleted", "label": label,
+                         "removed": removed})
+        return {"label": label, "removed": removed, "had_cluster": had_cluster}
+
+    def start(self, kinds: list[str], device_overrides: dict | None = None,
+              external_channels: list[str] | None = None) -> dict:
         if not self.asr:
             raise RuntimeError("call load_models() first")
         self.session.start()
@@ -103,10 +373,19 @@ class Pipeline:
         self._generation += 1
         gen = self._generation
 
+        external = set(external_channels or [])
+        # browser-fed channels: only these accept WebSocket audio, and only
+        # from a socket presenting this session's token
+        self.external_channels = set(external)
+        self.audio_token = secrets.token_urlsafe(24) if external else None
+        result_token = {"audio_token": self.audio_token} if external else {}
+        all_channels = list(dict.fromkeys([*kinds, *external]))
+        hw_kinds = [k for k in kinds if k not in external]
+
         def make_cb(kind):
             return lambda pcm, wc: self._feed(kind, pcm, wc)
 
-        for kind in kinds:
+        for kind in all_channels:
             self.channels[kind] = {
                 "vad": VADSegmenter(
                     threshold=self.cfg.vad.threshold,
@@ -119,16 +398,59 @@ class Pipeline:
                     emit=lambda evt, g=gen: self._on_transcript_event(evt, g),
                     enqueue_job=self.worker.submit,
                     extract_embeddings=(kind != "mic"),
+                    can_enqueue_progressive=lambda: self.worker.queue_depth == 0,
                 ),
             }
 
-        result = self.capture.start(kinds, make_cb, self.cfg.capture.block_ms,
-                                    device_overrides=device_overrides)
+        if hw_kinds:
+            result = self.capture.start(hw_kinds, make_cb, self.cfg.capture.block_ms,
+                                        device_overrides=device_overrides)
+        else:
+            result = {"started": [], "errors": {}, "devices": {}}
+
+        started = list(dict.fromkeys([*result.get("started", []), *external]))
+        result["started"] = started
+        result.update(result_token)
+        # drop channel entries whose hardware never started: they are never
+        # fed, yet their presence kept the pipeline 'running' once the
+        # browser channel went away - a reloaded page was offered Stop even
+        # though nothing was recording
+        for kind in hw_kinds:
+            if kind not in result.get("started", []):
+                self.channels.pop(kind, None)
+        if not self.channels:
+            # every source failed: there is nothing to run, so stay idle -
+            # otherwise the next Start would be answered 'already running'
+            return result
         self.running = True
         self._broadcast({"type": "state", "state": "listening",
-                         "channels": result.get("started", []),
+                         "channels": started,
                          "errors": result.get("errors", {})})
         return result
+
+    def feed_external(self, kind: str, pcm, wallclock: float | None = None) -> None:
+        """Feed 16 kHz mono float32 PCM from an external source (e.g. browser WebSocket)."""
+        if not self.running or kind not in self.external_channels:
+            return
+        self._feed(kind, pcm, wallclock if wallclock is not None else time.time())
+
+    def remove_external(self, kind: str) -> bool:
+        """The browser socket feeding ``kind`` is gone: close its open
+        utterance and drop the channel. Without this a page reload left the
+        pipeline 'running' on a channel nothing feeds, and the next Start was
+        answered with 'already running'. Stops the pipeline when it was the
+        last channel; returns True in that case."""
+        with self._ch_lock:
+            self.external_channels.discard(kind)
+            ch = self.channels.pop(kind, None)
+            last_channel = not self.channels
+        if ch is None:
+            return False
+        ch["transcriber"].flush()
+        if self.running and last_channel:
+            self.stop()
+            return True
+        return False
 
     def stop(self) -> None:
         self.capture.stop_all()
@@ -136,17 +458,23 @@ class Pipeline:
         # the VAD can never emit the end event and the last thing anyone
         # said would silently vanish. The final jobs still process normally
         # (same generation), so the closing transcripts reach the UI.
-        for ch in self.channels.values():
+        # Snapshot + clear under the lock: remove_external() popping a
+        # channel mid-iteration must not crash the stop, and a channel is
+        # flushed exactly once - here, or by remove_external if it won the
+        # pop first.
+        with self._ch_lock:
+            channels = list(self.channels.values())
+            self.running = False
+            self.channels.clear()
+            self.external_channels = set()
+            self.audio_token = None
+        for ch in channels:
             ch["transcriber"].flush()
-        self.running = False
-        self.channels.clear()
         self._broadcast({"type": "state", "state": "idle"})
 
     def shutdown(self) -> None:
         self.stop()
-        if self.worker:
-            self.worker.stop()
-            self.worker.join(timeout=3.0)
+        self._stop_worker()
 
     # -------------------------------------------------------------- flow
 
@@ -177,8 +505,17 @@ class Pipeline:
         # Only quiet-ish blocks may feed the estimate: without the cap,
         # sustained speech pushes the 20th percentile into the speech band
         # and the gate starts eating quiet words mid-sentence.
+        in_speech = ch["vad"].in_speech
+        # the histogram must measure the NOISE floor, so only non-speech
+        # blocks may enter it. Accepting speech blocks is self-poisoning:
+        # on a quiet stream (soft speaker, distant mic, quiet media on
+        # loopback) EVERY block falls under the 0.02 intake cap, the
+        # percentile climbs into the speech band, the gate saturates at its
+        # 0.01 cap and then zeroes real speech mid-sentence - measured on
+        # quiet FLEURS clips: 47/79 blocks zeroed, most of them continuous
+        # speech, after which the VAD literally never sees the audio again.
         hist = ch.setdefault("rms_history", [])
-        if rms < 0.02:
+        if not in_speech and rms < 0.02:
             hist.append(rms)
             if len(hist) > 200:  # ~20s at the 100ms capture cadence
                 hist.pop(0)
@@ -186,6 +523,12 @@ class Pipeline:
             floor_est = sorted(hist)[len(hist) // 5]  # 20th percentile
             gate = min(0.01, max(0.002, 3.0 * floor_est))
         else:
+            gate = 0.002
+        if in_speech:
+            # once speech is genuinely ongoing, the adaptive gate may only
+            # do harm: mid-sentence quiet words are still speech. Zero only
+            # what is indistinguishable from digital silence; the VAD's own
+            # silence timer decides when the utterance is over.
             gate = 0.002
         if rms < gate and len(pcm):
             pcm = np.zeros_like(pcm)
@@ -256,6 +599,11 @@ class Pipeline:
                                         text=data.get("text", ""),
                                         wallclock_start=data.get("wallclock_start", time.time()),
                                         wallclock_end=data.get("wallclock_end", time.time()))
+            if record is None:
+                # speaker was deleted mid-capture: retract the partial
+                self._broadcast({"type": "dropped", "channel": evt.channel,
+                                 "segment_id": evt.segment_id})
+                return
             self._broadcast({"type": "final", "channel": evt.channel,
                              "segment_id": evt.segment_id, **record})
             return
@@ -324,11 +672,20 @@ class Pipeline:
         # channel are a stationary-noise signature, not conversation - this
         # also carries the music-phantom case, whose texts recur verbatim
         norm = " ".join(text.lower().strip(".!?, ").split())
+        # high-frequency filler phrases on uncertain decodes: short ambiguous
+        # fragments (boundary edges, VAD blips) make Whisper emit the most
+        # common subtitle phrases in its training data. Both signals weak
+        # means the model itself is unsure it heard the phrase at all
+        is_filler = norm in f.filler_phrases
+        if is_filler and lp < f.filler_max_lp and alp < f.filler_max_alp:
+            return (f"filler-phrase hallucination: {norm!r} "
+                    f"(lp {lp:.2f}, alp {alp:.2f})")
         if len(norm.split()) <= f.repeat_max_words:
             last = self._last_short_final.get(channel)
-            if last and last[1] == norm and time.time() - last[0] < f.repeat_window_seconds:
-                return (f"identical short final repeated within "
-                        f"{f.repeat_window_seconds:.0f}s: {norm!r}")
+            window = (f.filler_repeat_window_seconds if is_filler
+                      else f.repeat_window_seconds)
+            if last and last[1] == norm and time.time() - last[0] < window:
+                return f"identical short final repeated within {window:.0f}s: {norm!r}"
         return None
 
     def _note_final_text(self, channel: str, text: str) -> None:
@@ -348,10 +705,11 @@ class Pipeline:
         )
 
     def _finalize_one(self, evt, data, embedding, duration_seconds,
-                      text, wallclock_start, wallclock_end) -> dict:
+                      text, wallclock_start, wallclock_end) -> dict | None:
         """Cluster attribution + session bookkeeping for one final piece
         (a whole utterance, or one subsegment of a split). Returns the
-        broadcastable record."""
+        broadcastable record, or None when the session dropped it because
+        the speaker was deleted mid-capture."""
         d = self.cfg.diarization
         can_shape = ((data.get("language_probability") or 0.0) >= d.shape_min_lp
                      and (data.get("avg_logprob") or 0.0) >= d.shape_min_alp)
@@ -378,7 +736,8 @@ class Pipeline:
         record.pop("embedding", None)
         record.pop("subsegments", None)
         record.pop("words", None)
-        self.session.add_final(evt.channel, evt.segment_id, record)
+        if not self.session.add_final(evt.channel, evt.segment_id, record):
+            return None
         return record
 
     def _emit_split_final(self, evt, data, subsegments, words) -> bool:
@@ -420,6 +779,8 @@ class Pipeline:
                 wallclock_start=piece["wallclock_start"],
                 wallclock_end=piece["wallclock_end"],
             )
+            if record is None:
+                continue  # speaker deleted mid-capture - piece dropped in session
             record["split_of_segment"] = True
             self._broadcast({"type": "final", "channel": evt.channel,
                              "segment_id": evt.segment_id, **record})
