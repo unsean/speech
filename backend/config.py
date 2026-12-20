@@ -48,6 +48,17 @@ class ASRConfig:
     first_pass_seconds: float = 0.5
     force_commit_seconds: float = 10.0 # commit sub-segment if utterance runs long
     min_utterance_seconds: float = 0.4 # ignore shorter speech blips
+    # Decoder priming backfires on SHORT fragments: the base prompt is mostly
+    # English text, and when the acoustic evidence is too weak to dominate the
+    # decoder (fragments of ~1s or less, e.g. a VAD split at a mid-sentence
+    # pause), the output falls back to the prompt's language distribution and
+    # comes out as hallucinated English filler instead of the actual speech
+    # (measured: a 0.96s Indonesian fragment decoded as "And that's the other
+    # one." with the prompt vs approximately-correct Indonesian without).
+    # On longer windows the audio evidence dominates and the prompt only
+    # affects orthography, which is its intended purpose. So finals shorter
+    # than this are decoded without the priming prompt.
+    prompt_min_audio_seconds: float = 2.0
     max_queue_lag_seconds: float = 20.0 # drop stale finals if lag spikes beyond this
     # model/hardware switch and restart wait this long for queued finals
     switch_drain_timeout_seconds: float = 30.0

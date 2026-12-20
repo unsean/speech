@@ -299,12 +299,18 @@ class StreamingTranscriber:
 
     def _enqueue(self, kind: str, audio: np.ndarray, end_sample: int,
                  extract_embedding: bool = False) -> None:
+        prompt = self._compose_prompt()
+        if len(audio) < int(self.cfg.prompt_min_audio_seconds * SAMPLE_RATE):
+            # short fragment: the mostly-English priming prompt would dominate
+            # the decoder and flip weak-evidence audio into hallucinated
+            # English filler (see ASRConfig.prompt_min_audio_seconds)
+            prompt = None
         job = ASRJob(
             segment_id=self.segment_id,
             channel=self.channel,
             kind=kind,
             audio=audio,
-            prompt=self._compose_prompt(),
+            prompt=prompt,
             enqueued_wallclock=time.time(),
             segment_start_wallclock=self._wallclock_at(self.segment_start_sample),
             segment_end_wallclock=self._wallclock_at(end_sample),

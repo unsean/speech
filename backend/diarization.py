@@ -258,10 +258,15 @@ class OnlineSpeakerClusterer:
         self.pending = [p for p in self.pending
                         if now - p["time"] <= self.pending_ttl]
         if confident:
-            for slot in self.pending:
+            for idx, slot in enumerate(self.pending):
                 sim = float(np.dot(embedding, slot["emb"]))
                 if sim >= self.threshold:
-                    self.pending.remove(slot)
+                    # delete by index, never list.remove(): equality-scanning
+                    # a list of dicts that hold numpy arrays raises
+                    # "truth value of an array is ambiguous" as soon as an
+                    # earlier slot is compared, and the crash kills the
+                    # finalization of the segment being processed
+                    del self.pending[idx]
                     # two sightings of one voice - but do NOT clone an
                     # existing speaker: when the pair still weak-matches a
                     # centroid above clone_reject_sim, these are embeddings

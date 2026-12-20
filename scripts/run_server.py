@@ -64,6 +64,15 @@ def _acquire_single_instance_lock():
 def _run_child(args) -> int:
     import uvicorn
 
+    # the Windows console is cp1252: printing transcripts containing
+    # non-Latin characters raises UnicodeEncodeError *inside the pipeline
+    # event path* and kills the segment being processed
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
     _instance_lock = _acquire_single_instance_lock()
     if _instance_lock is None:
         print("ERROR: another server instance is already running. Close it "

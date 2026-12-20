@@ -240,6 +240,26 @@ check("merge onto cluster-less target moves the cluster",
 check("merge with cluster-less source is history-only",
       cl.merge("UNKNOWN", "SPEAKER_07") is False)
 
+# --- scenario G3: confirming a pending voice while OTHER slots are also
+# pending must not crash. list.remove() equality-scans dicts holding numpy
+# arrays, which raises "truth value of an array is ambiguous" before even
+# reaching the target slot - the crash used to kill finalization mid-stream.
+cl = OnlineSpeakerClusterer()
+cl.assign(e0, 2.0)                           # SPEAKER_00 bootstrap
+v1 = unit(rng.standard_normal(192))          # unrelated voice 1 -> pending
+v2 = unit(rng.standard_normal(192))          # unrelated voice 2 -> pending
+cl.assign(v1, 2.0)
+cl.assign(v2, 2.0)
+n_pending = len(cl.pending)
+crashed = False
+try:
+    cl.assign(drifted(v2, u, 0.95), 2.0)     # confirms v2 while v1 still pending
+except ValueError:
+    crashed = True
+check("two pending slots then confirmation does not crash",
+      not crashed and n_pending == 2,
+      f"crashed={crashed} pending_before={n_pending}")
+
 # --- scenario G2: deleting a speaker forgets its voice; the voice then
 # re-enrolls as a fresh label rather than resurrecting the deleted one
 cl = OnlineSpeakerClusterer()

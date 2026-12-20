@@ -505,8 +505,17 @@ class Pipeline:
         # Only quiet-ish blocks may feed the estimate: without the cap,
         # sustained speech pushes the 20th percentile into the speech band
         # and the gate starts eating quiet words mid-sentence.
+        in_speech = ch["vad"].in_speech
+        # the histogram must measure the NOISE floor, so only non-speech
+        # blocks may enter it. Accepting speech blocks is self-poisoning:
+        # on a quiet stream (soft speaker, distant mic, quiet media on
+        # loopback) EVERY block falls under the 0.02 intake cap, the
+        # percentile climbs into the speech band, the gate saturates at its
+        # 0.01 cap and then zeroes real speech mid-sentence - measured on
+        # quiet FLEURS clips: 47/79 blocks zeroed, most of them continuous
+        # speech, after which the VAD literally never sees the audio again.
         hist = ch.setdefault("rms_history", [])
-        if rms < 0.02:
+        if not in_speech and rms < 0.02:
             hist.append(rms)
             if len(hist) > 200:  # ~20s at the 100ms capture cadence
                 hist.pop(0)
@@ -514,6 +523,12 @@ class Pipeline:
             floor_est = sorted(hist)[len(hist) // 5]  # 20th percentile
             gate = min(0.01, max(0.002, 3.0 * floor_est))
         else:
+            gate = 0.002
+        if in_speech:
+            # once speech is genuinely ongoing, the adaptive gate may only
+            # do harm: mid-sentence quiet words are still speech. Zero only
+            # what is indistinguishable from digital silence; the VAD's own
+            # silence timer decides when the utterance is over.
             gate = 0.002
         if rms < gate and len(pcm):
             pcm = np.zeros_like(pcm)
