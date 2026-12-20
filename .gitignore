@@ -21,3 +21,6 @@ models/
 backend/user_prefs.json
 backend/session_backup.json
 .server.lock
+
+# one-shot local generators, not for the repo
+make_pptx.py
